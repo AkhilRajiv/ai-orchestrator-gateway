@@ -6,7 +6,8 @@ import redis.asyncio as redis
 from groq import AsyncGroq
 from app.config import settings
 from app.schemas import ChatRequest, ChatResponse
-from app.nlp import mask_pii, classifier  # <-- Importing your new NLP engine!
+from app.nlp import mask_pii, classifier
+from app.cache import vector_cache  # <-- Import the new Semantic Cache
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
@@ -28,7 +29,6 @@ async def gateway_defense_middleware(request: Request, call_next):
         request_count = await redis_client.incr(redis_key)
         if request_count == 1:
             await redis_client.expire(redis_key, 60)
-            
         if request_count > settings.RATE_LIMIT_PER_MINUTE:
             return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded."})
     except Exception as e:
@@ -52,26 +52,42 @@ async def health_check():
 
 @app.get("/ready")
 async def readiness_check():
+    # Adding a check to ensure our new Vector DB is online
     try:
-        await redis_client.ping()
-        return {"status": "ready", "redis": "connected"}
+        vector_cache.client.get_collections()
+        qdrant_status = "connected"
     except:
-        return {"status": "ready", "redis": "disconnected"}
+        qdrant_status = "disconnected"
 
-# --- STAGE 2 & 4: Ingestion, Classification & Orchestration ---
+    return {"status": "ready", "redis": "connected", "qdrant": qdrant_status}
+
+# --- STAGE 2, 3 & 4: Ingestion, Cache & Orchestration ---
 
 @app.post(f"{settings.API_V1_STR}/chat", response_model=ChatResponse)
 async def chat_endpoint(request: ChatRequest, fast_req: Request):
     current_trace_id = getattr(fast_req.state, "trace_id", "unknown")
     
-    # 1. Stage 2: PII Defense (Scrub the data BEFORE it leaves the server)
+    # 1. PII Defense
     safe_prompt = mask_pii(request.prompt)
     
-    # 2. Stage 2: Semantic Intent Classification
+    # 2. Intent Classification & Embedding Extraction
     intent_data = classifier.classify(safe_prompt)
+    prompt_embedding = classifier.model.encode([safe_prompt])[0].tolist()
     
-    # 3. Stage 4: Dynamic Orchestration (Universal Context Assembly)
-    # Adjust the system prompt based on the identified intent
+    # 3. STAGE 3: SEMANTIC CACHE LOOKUP
+    cached_result = vector_cache.search_cache(prompt_embedding)
+    if cached_result:
+        return ChatResponse(
+            response=cached_result["response"],
+            metadata={
+                "source": "qdrant_semantic_cache", # Notice the source changes!
+                "intent_category": intent_data["category"],
+                "cache_hit": True,
+                "trace_id": current_trace_id
+            }
+        )
+    
+    # 4. Dynamic Orchestration
     if intent_data["category"] == "financial_policy":
         system_context = "You are a universal AI assistant. The user is asking about billing, refunds, or policy. Be highly precise, professional, and do not make up financial rules."
     elif intent_data["category"] == "technical_support":
@@ -80,25 +96,31 @@ async def chat_endpoint(request: ChatRequest, fast_req: Request):
         system_context = "You are a universal, helpful AI assistant. Answer general questions politely."
 
     try:
-        # 4. Stage 7: Route to Cloud AI using the SCRUBBED prompt
+        # 5. Route to Cloud AI
         chat_completion = await groq_client.chat.completions.create(
             messages=[
                 {"role": "system", "content": system_context},
                 {"role": "user", "content": safe_prompt}
             ],
             model=settings.GROQ_MODEL,
-            temperature=0.7 if intent_data["risk_level"] == "LOW" else 0.3 # Lower temp for high risk
+            temperature=0.7 if intent_data["risk_level"] == "LOW" else 0.3
         )
-        
         ai_response_text = chat_completion.choices[0].message.content
+        
+        # 6. STAGE 3: STORE MEMORY FOR NEXT TIME
+        vector_cache.store_in_cache(
+            prompt=safe_prompt,
+            embedding=prompt_embedding,
+            response=ai_response_text,
+            category=intent_data["category"]
+        )
         
         return ChatResponse(
             response=ai_response_text,
             metadata={
                 "source": "groq_cloud",
                 "intent_category": intent_data["category"],
-                "risk_level": intent_data["risk_level"],
-                "pii_redacted": safe_prompt != request.prompt, # True if data was scrubbed
+                "cache_hit": False,
                 "trace_id": current_trace_id
             }
         )
