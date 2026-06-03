@@ -1,4 +1,5 @@
 import time
+import asyncio 
 from uuid import uuid4
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -7,7 +8,7 @@ from groq import AsyncGroq
 from app.config import settings
 from app.schemas import ChatRequest, ChatResponse
 from app.nlp import mask_pii, classifier
-from app.cache import vector_cache  # <-- Import the new Semantic Cache
+from app.cache import vector_cache
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
@@ -17,6 +18,10 @@ app = FastAPI(
 
 redis_client = redis.from_url(settings.REDIS_URL, decode_responses=True)
 groq_client = AsyncGroq(api_key=settings.GROQ_API_KEY)
+
+# --- 2. THE VRAM CONCURRENCY LOCK ---
+# This ensures only X heavy AI generation happens at a time (controlled by config).
+gpu_semaphore = asyncio.Semaphore(settings.SEMAPHORE_LIMIT) 
 
 # --- STAGE 1: Defense Middleware ---
 
@@ -52,7 +57,6 @@ async def health_check():
 
 @app.get("/ready")
 async def readiness_check():
-    # Adding a check to ensure our new Vector DB is online
     try:
         vector_cache.client.get_collections()
         qdrant_status = "connected"
@@ -67,27 +71,27 @@ async def readiness_check():
 async def chat_endpoint(request: ChatRequest, fast_req: Request):
     current_trace_id = getattr(fast_req.state, "trace_id", "unknown")
     
-    # 1. PII Defense
     safe_prompt = mask_pii(request.prompt)
-    
-    # 2. Intent Classification & Embedding Extraction
     intent_data = classifier.classify(safe_prompt)
     prompt_embedding = classifier.model.encode([safe_prompt])[0].tolist()
     
-    # 3. STAGE 3: SEMANTIC CACHE LOOKUP
-    cached_result = vector_cache.search_cache(prompt_embedding)
+    # --- STAGE 3: SEMANTIC CACHE LOOKUP (Updated with config threshold) ---
+    cached_result = vector_cache.search_cache(
+        query_embedding=prompt_embedding,
+        threshold=settings.CACHE_SIMILARITY_THRESHOLD
+    )
+    
     if cached_result:
         return ChatResponse(
             response=cached_result["response"],
             metadata={
-                "source": "qdrant_semantic_cache", # Notice the source changes!
+                "source": "qdrant_semantic_cache",
                 "intent_category": intent_data["category"],
                 "cache_hit": True,
                 "trace_id": current_trace_id
             }
         )
     
-    # 4. Dynamic Orchestration
     if intent_data["category"] == "financial_policy":
         system_context = "You are a universal AI assistant. The user is asking about billing, refunds, or policy. Be highly precise, professional, and do not make up financial rules."
     elif intent_data["category"] == "technical_support":
@@ -96,23 +100,25 @@ async def chat_endpoint(request: ChatRequest, fast_req: Request):
         system_context = "You are a universal, helpful AI assistant. Answer general questions politely."
 
     try:
-        # 5. Route to Cloud AI
-        chat_completion = await groq_client.chat.completions.create(
-            messages=[
-                {"role": "system", "content": system_context},
-                {"role": "user", "content": safe_prompt}
-            ],
-            model=settings.GROQ_MODEL,
-            temperature=0.7 if intent_data["risk_level"] == "LOW" else 0.3
-        )
-        ai_response_text = chat_completion.choices[0].message.content
+        # --- 3. APPLYING THE LOCK ---
+        async with gpu_semaphore:
+            chat_completion = await groq_client.chat.completions.create(
+                messages=[
+                    {"role": "system", "content": system_context},
+                    {"role": "user", "content": safe_prompt}
+                ],
+                model=settings.GROQ_MODEL,
+                temperature=0.7 if intent_data["risk_level"] == "LOW" else 0.3
+            )
+            ai_response_text = chat_completion.choices[0].message.content
         
-        # 6. STAGE 3: STORE MEMORY FOR NEXT TIME
+        # --- STAGE 3: STORE MEMORY FOR NEXT TIME (Updated with confidence score) ---
         vector_cache.store_in_cache(
             prompt=safe_prompt,
             embedding=prompt_embedding,
             response=ai_response_text,
-            category=intent_data["category"]
+            category=intent_data["category"],
+            confidence=intent_data["confidence"]
         )
         
         return ChatResponse(

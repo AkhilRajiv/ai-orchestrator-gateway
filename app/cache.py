@@ -1,4 +1,5 @@
 from uuid import uuid4
+from datetime import datetime, timezone
 from qdrant_client import QdrantClient
 from qdrant_client.http import models
 
@@ -19,11 +20,11 @@ class SemanticCache:
                 )
             )
 
-    def search_cache(self, query_embedding: list[float], threshold: float = 0.90):
+    def search_cache(self, query_embedding: list[float], threshold: float):
         """
-        Searches the cache for a highly similar past prompt using Qdrant's Query API.
+        Searches the cache for a highly similar past prompt using Qdrant's Query API
+        and a dynamically injected threshold from config.
         """
-        # Updated to use the unified query_points interface
         search_result = self.client.query_points(
             collection_name=self.collection_name,
             query=query_embedding,
@@ -35,8 +36,8 @@ class SemanticCache:
             return search_result[0].payload
         return None
 
-    def store_in_cache(self, prompt: str, embedding: list[float], response: str, category: str):
-        """Saves a successfully generated AI response into the vector database."""
+    def store_in_cache(self, prompt: str, embedding: list[float], response: str, category: str, confidence: float):
+        """Saves a successfully generated AI response and analytical metadata into the vector database."""
         self.client.upsert(
             collection_name=self.collection_name,
             points=[
@@ -46,7 +47,9 @@ class SemanticCache:
                     payload={
                         "prompt": prompt,
                         "response": response,
-                        "category": category
+                        "category": category,
+                        "confidence_score": confidence,
+                        "created_at": datetime.now(timezone.utc).isoformat()
                     }
                 )
             ]

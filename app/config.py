@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     SEMAPHORE_LIMIT: int = 2
     QUEUE_OVERFLOW_LIMIT: int = 5
 
+    # --- NEW: Stage 3 Cache Config ---
+    CACHE_SIMILARITY_THRESHOLD: float = 0.90
+
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 
 settings = Settings()
