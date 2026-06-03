@@ -3,24 +3,21 @@ from uuid import uuid4
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 import redis.asyncio as redis
-from groq import AsyncGroq  # Import the asynchronous Groq client
+from groq import AsyncGroq
 from app.config import settings
 from app.schemas import ChatRequest, ChatResponse
+from app.nlp import mask_pii, classifier  # <-- Importing your new NLP engine!
 
-# Initialize the FastAPI Application
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.VERSION,
-    description="AI Response Orchestrator Gateway"
+    description="Universal AI Response Orchestrator Gateway"
 )
 
-# Initialize Async Redis Client
 redis_client = redis.from_url(settings.REDIS_URL, decode_responses=True)
-
-# Initialize Async Groq Client (Automatically picks up settings.GROQ_API_KEY)
 groq_client = AsyncGroq(api_key=settings.GROQ_API_KEY)
 
-# --- STAGE 1: Defense Middleware (Tracing & Rate Limiting) ---
+# --- STAGE 1: Defense Middleware ---
 
 @app.middleware("http")
 async def gateway_defense_middleware(request: Request, call_next):
@@ -33,12 +30,9 @@ async def gateway_defense_middleware(request: Request, call_next):
             await redis_client.expire(redis_key, 60)
             
         if request_count > settings.RATE_LIMIT_PER_MINUTE:
-            return JSONResponse(
-                status_code=429, 
-                content={"detail": "Too Many Requests. Rate limit exceeded."}
-            )
+            return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded."})
     except Exception as e:
-        print(f"Redis connection warning: {e}")
+        print(f"Redis warning: {e}")
 
     trace_id = str(uuid4())
     request.state.trace_id = trace_id
@@ -52,8 +46,6 @@ async def gateway_defense_middleware(request: Request, call_next):
     
     return response
 
-# --- STAGE 1: Health & Readiness Endpoints ---
-
 @app.get("/health")
 async def health_check():
     return {"status": "alive", "version": settings.VERSION}
@@ -62,60 +54,57 @@ async def health_check():
 async def readiness_check():
     try:
         await redis_client.ping()
-        redis_status = "connected"
+        return {"status": "ready", "redis": "connected"}
     except:
-        redis_status = "disconnected"
-        
-    return {"status": "ready", "redis": redis_status}
+        return {"status": "ready", "redis": "disconnected"}
 
-# --- STAGE 4 & 7: Live Cloud AI Generation Endpoint ---
+# --- STAGE 2 & 4: Ingestion, Classification & Orchestration ---
 
 @app.post(f"{settings.API_V1_STR}/chat", response_model=ChatResponse)
 async def chat_endpoint(request: ChatRequest, fast_req: Request):
-    """
-    Main entry point for user requests.
-    Routes directly to Groq Cloud (Llama 3) asynchronously.
-    """
     current_trace_id = getattr(fast_req.state, "trace_id", "unknown")
     
+    # 1. Stage 2: PII Defense (Scrub the data BEFORE it leaves the server)
+    safe_prompt = mask_pii(request.prompt)
+    
+    # 2. Stage 2: Semantic Intent Classification
+    intent_data = classifier.classify(safe_prompt)
+    
+    # 3. Stage 4: Dynamic Orchestration (Universal Context Assembly)
+    # Adjust the system prompt based on the identified intent
+    if intent_data["category"] == "financial_policy":
+        system_context = "You are a universal AI assistant. The user is asking about billing, refunds, or policy. Be highly precise, professional, and do not make up financial rules."
+    elif intent_data["category"] == "technical_support":
+        system_context = "You are a universal AI technical support assistant. Provide clear, step-by-step troubleshooting advice."
+    else:
+        system_context = "You are a universal, helpful AI assistant. Answer general questions politely."
+
     try:
-        # Call the Groq API asynchronously using the model configured in config.py
+        # 4. Stage 7: Route to Cloud AI using the SCRUBBED prompt
         chat_completion = await groq_client.chat.completions.create(
             messages=[
-                {
-                    "role": "system",
-                    "content": "You are a helpful customer service assistant for Swiggy."
-                },
-                {
-                    "role": "user",
-                    "content": request.prompt
-                }
+                {"role": "system", "content": system_context},
+                {"role": "user", "content": safe_prompt}
             ],
             model=settings.GROQ_MODEL,
-            temperature=0.7
+            temperature=0.7 if intent_data["risk_level"] == "LOW" else 0.3 # Lower temp for high risk
         )
         
-        # Extract the raw text response from the model
         ai_response_text = chat_completion.choices[0].message.content
         
         return ChatResponse(
             response=ai_response_text,
             metadata={
-                "source": "groq_cloud_fallback", 
-                "model_used": settings.GROQ_MODEL,
-                "status": "success",
+                "source": "groq_cloud",
+                "intent_category": intent_data["category"],
+                "risk_level": intent_data["risk_level"],
+                "pii_redacted": safe_prompt != request.prompt, # True if data was scrubbed
                 "trace_id": current_trace_id
             }
         )
         
     except Exception as e:
-        # Stage 7 Graceful Degradation: If the API fails or times out, return a safe string
         return ChatResponse(
             response="I am currently experiencing connection difficulties. Please try again shortly.",
-            metadata={
-                "source": "graceful_degradation_fallback",
-                "status": "error",
-                "error_details": str(e),
-                "trace_id": current_trace_id
-            }
+            metadata={"source": "fallback", "status": "error", "trace_id": current_trace_id}
         )
