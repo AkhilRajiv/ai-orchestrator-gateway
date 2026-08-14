@@ -1,0 +1,19 @@
+global:
+  scrape_interval: 5s # Scrape the API every 5 seconds for real-time graphs
+
+# 1. Point to the new rules file we just created
+rule_files:
+  - "alert.rules.yml"
+
+# 2. Tell Prometheus where the Alertmanager lives inside the Docker network
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['alertmanager:9093']
+
+scrape_configs:
+  - job_name: 'fastapi_orchestrator'
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: ['host.docker.internal:8000'] # Points Docker back to your Windows Uvicorn server
+

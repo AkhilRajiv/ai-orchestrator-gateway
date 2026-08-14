@@ -1,0 +1,4 @@
+/* Tailwind v4 uses @import instead of the old @tailwind directives */
+@import "tailwindcss";
+
+/* We removed the body { @apply ... } block that was causing the crash! */

@@ -25,7 +25,7 @@ class IntentClassifier:
     def __init__(self):
         # all-MiniLM-L6-v2 is ultra-fast and tiny (~90MB)
         # The first time this runs, it will download the model to your cache.
-        self.model = SentenceTransformer('all-MiniLM-L6-v2')
+        self.model = SentenceTransformer('all-MiniLM-L6-v2', device='cpu')
         
         # Define our enterprise categories and their risk profiles
         self.categories = {

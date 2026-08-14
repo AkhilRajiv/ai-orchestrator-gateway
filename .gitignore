@@ -1,3 +1,14 @@
+# Python & Environments
 venv/
 __pycache__/
+*.pyc
 .env
+
+# AI Models & Databases
+hf_cache/
+qdrant_data/
+qdrant_storage/
+
+# Node/React
+node_modules/
+dist/

@@ -1,0 +1,17 @@
+route:
+  group_by: ['alertname']
+  group_wait: 10s
+  group_interval: 5m
+  repeat_interval: 3h
+  receiver: 'slack_backend_team'
+
+receivers:
+  - name: 'slack_backend_team'
+    slack_configs:
+      # In a real enterprise, you would paste your actual Slack Webhook URL here.
+      # Safely scrubbed to pass GitHub Push Protection Secret Scanning.
+      - api_url: '<INSERT_SLACK_WEBHOOK_URL_HERE>'
+        channel: '#ai-orchestrator-alerts'
+        send_resolved: true
+        title: '{{ template "slack.default.title" . }}'
+        text: '{{ template "slack.default.text" . }}'

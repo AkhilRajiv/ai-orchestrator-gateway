@@ -23,7 +23,7 @@ class SemanticCache:
     def search_cache(self, query_embedding: list[float], threshold: float):
         """
         Searches the cache for a highly similar past prompt using Qdrant's Query API
-        and a dynamically injected threshold from config.
+        and a dynamically injected threshold from config. Returns both payload AND score.
         """
         search_result = self.client.query_points(
             collection_name=self.collection_name,
@@ -33,7 +33,12 @@ class SemanticCache:
         ).points
         
         if search_result:
-            return search_result[0].payload
+            hit = search_result[0]
+            # V4 UPGRADE: We must return the mathematical score for RAG logic
+            return {
+                "payload": hit.payload,
+                "score": hit.score
+            }
         return None
 
     def store_in_cache(self, prompt: str, embedding: list[float], response: str, category: str, confidence: float):
