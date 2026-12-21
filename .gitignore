@@ -1,14 +1,75 @@
 # Python & Environments
 venv/
+.venv/
+env/
 __pycache__/
-*.pyc
-.env
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
-# AI Models & Databases
+# Environment Variables & Secrets (NEVER commit real secrets)
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+slack_webhook_url
+
+# AI Models, Caches & Weights
 hf_cache/
+models/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+*.gguf
+
+# Databases & Persistent Runtime Data
 qdrant_data/
 qdrant_storage/
+redis_data/
+prometheus_data/
+grafana_data/
+postgres_data/
+*.db
+*.sqlite
+*.sqlite3
+dump.rdb
+appendonly.aof
 
-# Node/React
+# Node / React Frontend
 node_modules/
 dist/
+dist-ssr/
+*.tsbuildinfo
+*.local
+
+# Logs & Temporary Files
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+tmp/
+temp/
+*.tmp
+*.temp
+*.bak
+
+# IDE & OS Files
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.sw?

@@ -1,0 +1,71 @@
+{
+  "id": null,
+  "uid": "ai-orchestrator-overview",
+  "title": "AI Orchestrator Gateway Overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "tags": ["ai-orchestrator", "fastapi"],
+  "time": { "from": "now-15m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Total Chat Requests",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "targets": [{ "expr": "sum(orchestrator_requests_total)", "refId": "A" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "DLQ Size",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "targets": [{ "expr": "orchestrator_dlq_size", "refId": "A" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "GPU Active / Queued",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "orchestrator_gpu_active_tasks", "legendFormat": "active", "refId": "A" },
+        { "expr": "orchestrator_gpu_queued_requests", "legendFormat": "queued", "refId": "B" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Groq Circuit Breaker (0=CLOSED, 1=HALF, 2=OPEN)",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [{ "expr": "orchestrator_circuit_breaker_state", "refId": "A" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Requests / sec by Source",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [{ "expr": "sum by (source) (rate(orchestrator_requests_total[1m]))", "legendFormat": "{{source}}", "refId": "A" }]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Chat Latency (Avg seconds)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "targets": [{ "expr": "sum(rate(orchestrator_chat_latency_seconds_sum[5m])) / sum(rate(orchestrator_chat_latency_seconds_count[5m]))", "legendFormat": "avg_s", "refId": "A" }]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Cache Events Rate",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 12 },
+      "targets": [{ "expr": "sum by (result) (rate(orchestrator_cache_events_total[5m]))", "legendFormat": "{{result}}", "refId": "A" }]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "PII Detections by Type",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 12 },
+      "targets": [{ "expr": "sum by (pii_type) (rate(orchestrator_pii_detections_total[5m]))", "legendFormat": "{{pii_type}}", "refId": "A" }]
+    }
+  ]
+}

@@ -1,0 +1,61 @@
+# Version control & editor metadata
+.git
+.gitignore
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Environment files & secrets
+.env
+.env.*
+secrets/
+*.pem
+*.key
+slack_webhook_url
+
+# Python virtual environments & caches
+venv/
+.venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# AI model caches & weights
+hf_cache/
+models/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+*.gguf
+
+# Persistent databases & runtime data
+qdrant_data/
+qdrant_storage/
+redis_data/
+prometheus_data/
+grafana_data/
+postgres_data/
+*.db
+*.sqlite
+*.sqlite3
+dump.rdb
+appendonly.aof
+
+# Logs & temporary files
+logs/
+*.log
+tmp/
+temp/
+*.tmp
+
+# Non-backend directories (keeps Docker build context minimal)
+ai-orchestrator-console/
+docs/
+monitoring/
+tests/

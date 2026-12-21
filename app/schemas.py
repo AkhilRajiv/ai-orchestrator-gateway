@@ -2,17 +2,20 @@ import json
 from pydantic import BaseModel, Field, ValidationError
 
 class ChatRequest(BaseModel):
-    # This is your Stage 1 OOM Defense. Hard limit of 1000 characters.
+    # Stage 1 OOM defense: hard limit of 1000 characters
     prompt: str = Field(
-        ..., 
-        min_length=1, 
-        max_length=1000, 
-        description="The text prompt from the user."
+        ...,
+        min_length=1,
+        max_length=1000,
+        description="The text prompt from the user.",
     )
-    # Optional tracking for Stage 8 observability
+    # Strict session_id validation prevents Redis key injection and unbounded key names
     session_id: str = Field(
-        default="anonymous", 
-        description="Tracking ID for the current user/session."
+        default="anonymous",
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9_-]+$",
+        description="Tracking ID for the current user/session.",
     )
 
 class ChatResponse(BaseModel):

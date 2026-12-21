@@ -1,17 +1,21 @@
+# Safe default Alertmanager configuration (no hardcoded credentials or invalid webhook URLs).
+# To enable Slack/webhook delivery:
+# 1. Supply a real receiver URL via a secret-mounted config file (do NOT commit webhooks to Git).
+# 2. Switch the route receiver from 'default_noop' to your configured receiver.
+
 route:
   group_by: ['alertname']
   group_wait: 10s
   group_interval: 5m
   repeat_interval: 3h
-  receiver: 'slack_backend_team'
+  receiver: 'default_noop'
 
 receivers:
-  - name: 'slack_backend_team'
-    slack_configs:
-      # In a real enterprise, you would paste your actual Slack Webhook URL here.
-      # Safely scrubbed to pass GitHub Push Protection Secret Scanning.
-      - api_url: '<INSERT_SLACK_WEBHOOK_URL_HERE>'
-        channel: '#ai-orchestrator-alerts'
-        send_resolved: true
-        title: '{{ template "slack.default.title" . }}'
-        text: '{{ template "slack.default.text" . }}'
+  - name: 'default_noop'
+
+  # Example Slack receiver (keep secret webhook URLs out of version control):
+  # - name: 'slack_backend_team'
+  #   slack_configs:
+  #     - api_url_file: '/etc/alertmanager/secrets/slack_webhook_url'
+  #       channel: '#ai-orchestrator-alerts'
+  #       send_resolved: true

@@ -1,86 +1,194 @@
 import time
-from typing import Tuple
+from app.metrics import record_circuit_breaker_metric
+
+# Atomic Lua script for checking breaker state and acquiring a single HALF-OPEN canary probe.
+# Returns: 1 if breaker is OPEN / probe already in-flight (block call)
+#          0 if call is allowed (CLOSED or this caller won the HALF-OPEN probe lease)
+_CHECK_AND_ACQUIRE_LUA = """
+local state_key = KEYS[1]
+local cooldown_key = KEYS[2]
+local probe_key = KEYS[3]
+
+local now = tonumber(ARGV[1])
+local probe_ttl = tonumber(ARGV[2])
+
+local state = redis.call('GET', state_key)
+if not state or state == 'CLOSED' then
+    return 0
+end
+
+if state == 'OPEN' then
+    local raw_cooldown = redis.call('GET', cooldown_key)
+    local cooldown_until = tonumber(raw_cooldown)
+    if (not cooldown_until) or (now >= cooldown_until) then
+        redis.call('SET', state_key, 'HALF-OPEN')
+        redis.call('SET', probe_key, '1', 'EX', probe_ttl)
+        return 0
+    end
+    return 1
+end
+
+if state == 'HALF-OPEN' then
+    local acquired = redis.call('SET', probe_key, '1', 'NX', 'EX', probe_ttl)
+    if acquired then
+        return 0
+    end
+    return 1
+end
+
+return 0
+"""
+
+# Atomic Lua script for recording a failure.
+# Returns: resulting state string ('CLOSED' or 'OPEN')
+_RECORD_FAILURE_LUA = """
+local state_key = KEYS[1]
+local breaker_key = KEYS[2]
+local cooldown_key = KEYS[3]
+local probe_key = KEYS[4]
+
+local threshold = tonumber(ARGV[1])
+local cooldown_target = ARGV[2]
+local window_seconds = tonumber(ARGV[3])
+
+local state = redis.call('GET', state_key)
+if not state then
+    state = 'CLOSED'
+end
+
+if state == 'HALF-OPEN' then
+    redis.call('SET', state_key, 'OPEN')
+    redis.call('SET', cooldown_key, cooldown_target)
+    redis.call('DEL', breaker_key, probe_key)
+    return 'OPEN'
+end
+
+if state == 'OPEN' then
+    if redis.call('EXISTS', cooldown_key) == 0 then
+        redis.call('SET', cooldown_key, cooldown_target)
+    end
+    return 'OPEN'
+end
+
+local failures = redis.call('INCR', breaker_key)
+local ttl = redis.call('TTL', breaker_key)
+if failures == 1 or ttl == -1 then
+    redis.call('EXPIRE', breaker_key, window_seconds)
+end
+
+if failures >= threshold then
+    redis.call('SET', state_key, 'OPEN')
+    redis.call('SET', cooldown_key, cooldown_target)
+    redis.call('DEL', breaker_key, probe_key)
+    return 'OPEN'
+end
+
+return 'CLOSED'
+"""
+
+# Atomic Lua script for resetting the circuit breaker on success.
+_RECORD_SUCCESS_LUA = """
+local state_key = KEYS[1]
+local breaker_key = KEYS[2]
+local cooldown_key = KEYS[3]
+local probe_key = KEYS[4]
+
+local prev = redis.call('GET', state_key) or 'CLOSED'
+redis.call('SET', state_key, 'CLOSED')
+redis.call('DEL', breaker_key, cooldown_key, probe_key)
+return prev
+"""
+
 
 class CircuitBreaker:
-    def __init__(self, redis_client, failure_threshold: int = 3, cooldown_seconds: int = 300):
+    def __init__(
+        self,
+        redis_client,
+        failure_threshold: int = 3,
+        cooldown_seconds: int = 300,
+        failure_window_seconds: int = 60,
+        probe_lease_seconds: int = 30,
+    ):
         self.redis = redis_client
         self.threshold = failure_threshold
         self.cooldown = cooldown_seconds
-        
-        # Redis Keys matching your architecture
+        self.failure_window = failure_window_seconds
+        self.probe_lease = probe_lease_seconds
+
+        # Redis Keys matching architecture
         self.breaker_key = "circuit_breaker:groq:failures"
         self.state_key = "circuit_breaker:groq:state"
         self.cooldown_key = "circuit_breaker:groq:cooldown_until"
+        self.probe_key = "circuit_breaker:groq:probe_lock"
+
+    async def get_state(self) -> str:
+        """Reads current circuit breaker state and refreshes the Prometheus gauge."""
+        raw_state = await self.redis.get(self.state_key)
+        state = raw_state.decode("utf-8") if isinstance(raw_state, bytes) else (raw_state or "CLOSED")
+        record_circuit_breaker_metric(state)
+        return state
 
     async def is_open(self) -> bool:
-        """Check if the circuit breaker has tripped, handling autonomous HALF-OPEN generation."""
-        raw_state = await self.redis.get(self.state_key)
-        
-        # FIX: Removed .decode('utf-8') because Redis is already returning strings
-        state = raw_state if raw_state else "CLOSED"
+        """
+        Atomically checks whether the circuit breaker blocks outbound cloud traffic.
+        When OPEN cooldown expires, transitions to HALF-OPEN and grants a single
+        time-bounded canary probe lease.
+        """
+        blocked = await self.redis.eval(
+            _CHECK_AND_ACQUIRE_LUA,
+            3,
+            self.state_key,
+            self.cooldown_key,
+            self.probe_key,
+            str(time.time()),
+            str(self.probe_lease),
+        )
+        is_blocked = bool(int(blocked))
+        if is_blocked:
+            await self.get_state()
+        return is_blocked
 
-        if state == "OPEN":
-            raw_cooldown_until = await self.redis.get(self.cooldown_key)
-            if raw_cooldown_until:
-                cooldown_until = float(raw_cooldown_until)
-                # If current epoch time has passed the target cooldown threshold
-                if time.time() >= cooldown_until:
-                    print("🔄 [CIRCUIT BREAKER] Cooldown window expired. Transitioning to HALF-OPEN canary state.")
-                    await self.redis.set(self.state_key, "HALF-OPEN")
-                    return False  # False allows the very next request to try passing through
-                return True  # System is still actively in an OPEN block window
-            return True
-            
-        return False
+    async def record_failure(self) -> str:
+        """Atomically increments failures and trips the breaker (or re-trips from HALF-OPEN)."""
+        cooldown_target = str(time.time() + self.cooldown)
+        new_state = await self.redis.eval(
+            _RECORD_FAILURE_LUA,
+            4,
+            self.state_key,
+            self.breaker_key,
+            self.cooldown_key,
+            self.probe_key,
+            str(self.threshold),
+            cooldown_target,
+            str(self.failure_window),
+        )
+        state_str = new_state.decode("utf-8") if isinstance(new_state, bytes) else str(new_state)
+        record_circuit_breaker_metric(state_str)
+        if state_str == "OPEN":
+            print(f"🚨 [CIRCUIT BREAKER] Circuit is OPEN for {self.cooldown}s.")
+        return state_str
 
-    async def record_failure(self):
-        """Increment the failure counter. Trip the breaker if threshold is reached or if canary fails."""
-        raw_state = await self.redis.get(self.state_key)
-        
-        # FIX: Removed .decode('utf-8')
-        state = raw_state if raw_state else "CLOSED"
-        
-        # If the canary request fails while in HALF-OPEN, immediately fast-trip back to OPEN
-        if state == "HALF-OPEN":
-            cooldown_target = time.time() + self.cooldown
-            print(f"🚨 [CIRCUIT BREAKER] Canary probe failed! Instantly returning to OPEN state for {self.cooldown}s.")
-            await self.redis.set(self.state_key, "OPEN")
-            await self.redis.set(self.cooldown_key, str(cooldown_target))
-            await self.redis.delete(self.breaker_key)
-            return
-
-        # Normal sliding-window counting logic
-        failures = await self.redis.incr(self.breaker_key)
-        if failures == 1:
-            await self.redis.expire(self.breaker_key, 60) # 1 minute moving window
-            
-        if failures >= self.threshold:
-            cooldown_target = time.time() + self.cooldown
-            print(f"🚨 [CIRCUIT BREAKER] Threshold reached! Tripping breaker to OPEN state for {self.cooldown}s.")
-            await self.redis.set(self.state_key, "OPEN")
-            await self.redis.set(self.cooldown_key, str(cooldown_target))
-            await self.redis.delete(self.breaker_key)
-
-    async def record_success(self):
-        """Clear failures and restore system status if a request succeeds."""
-        raw_state = await self.redis.get(self.state_key)
-        
-        # FIX: Removed .decode('utf-8')
-        state = raw_state if raw_state else "CLOSED"
-        
-        if state == "HALF-OPEN":
+    async def record_success(self) -> None:
+        """Atomically clears failure counters, releases probe lock, and restores CLOSED."""
+        prev = await self.redis.eval(
+            _RECORD_SUCCESS_LUA,
+            4,
+            self.state_key,
+            self.breaker_key,
+            self.cooldown_key,
+            self.probe_key,
+        )
+        prev_str = prev.decode("utf-8") if isinstance(prev, bytes) else str(prev)
+        record_circuit_breaker_metric("CLOSED")
+        if prev_str == "HALF-OPEN":
             print("✅ [CIRCUIT BREAKER] Canary request passed! Restoring infrastructure state to CLOSED.")
-            
-        await self.redis.set(self.state_key, "CLOSED")
-        await self.redis.delete(self.breaker_key)
-        await self.redis.delete(self.cooldown_key)
 
     def get_graceful_fallback(self, category: str) -> str:
-        """Provide immediate category-aware text if the system is completely overwhelmed."""
+        """Provide immediate category-aware text when both cloud and local inference fail."""
         fallbacks = {
             "technical_support": "Our systems are under heavy load. Please try restarting your device or checking the documentation, and reach out again shortly.",
             "financial_policy": "We are experiencing high traffic. Please check our official policy documents on the billing portal.",
-            "Software Architecture": "System compute resources are currently saturated. Please submit your architectural query again in a few minutes.",
-            "default": "I am currently processing a massive influx of data and need a moment to catch up. Please try your request again shortly."
+            "general_chat": "I am currently processing a high influx of requests and need a moment to catch up. Please try again shortly.",
+            "default": "I am currently processing a massive influx of data and need a moment to catch up. Please try your request again shortly.",
         }
         return fallbacks.get(category, fallbacks["default"])

@@ -5,6 +5,34 @@ import { Input } from "@/components/ui/input";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
+import { API_BASE_URL } from "@/lib/api";
+
+function getOrCreateSessionId(): string {
+  const existing = sessionStorage.getItem("chatSessionId");
+  if (existing) return existing;
+  const generated = `sess_${typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID().slice(0, 12) : Date.now().toString(36)}`;
+  sessionStorage.setItem("chatSessionId", generated);
+  return generated;
+}
+
+interface ChatMessage {
+  role: "user" | "system";
+  content: string;
+}
+
+interface RequestTelemetry {
+  source: string;
+  intent_category: string;
+  confidence?: number;
+  reason_codes?: string[];
+  requires_action?: boolean;
+  cache_hit?: boolean;
+  cache_score?: number;
+  pii_detected?: boolean;
+  pii_types?: string[];
+  audit_enqueued?: boolean;
+  trace_id?: string;
+}
 
 export default function CommandCenter() {
   const [input, setInput] = useState("");
@@ -14,14 +42,16 @@ export default function CommandCenter() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   // Load saved state
-  const [telemetry, setTelemetry] = useState<any>(() => {
+  const [telemetry, setTelemetry] = useState<RequestTelemetry | null>(() => {
     const saved = sessionStorage.getItem("chatTelemetry");
-    return saved ? JSON.parse(saved) : null;
+    return saved ? (JSON.parse(saved) as RequestTelemetry) : null;
   }); 
 
-  const [messages, setMessages] = useState(() => {
+  const [messages, setMessages] = useState<ChatMessage[]>(() => {
     const saved = sessionStorage.getItem("chatMessages");
-    return saved ? JSON.parse(saved) : [{ role: "system", content: "AI Orchestrator connected. Awaiting prompt." }];
+    return saved
+      ? (JSON.parse(saved) as ChatMessage[])
+      : [{ role: "system", content: "AI Orchestrator connected. Awaiting prompt." }];
   });
 
   // Save state on change
@@ -44,12 +74,16 @@ export default function CommandCenter() {
     scrollToBottom();
   }, [messages]);
 
+  const [sessionId, setSessionId] = useState<string>(() => getOrCreateSessionId());
+
   // Clear Chat function
   const clearChat = () => {
     setMessages([{ role: "system", content: "AI Orchestrator connected. Awaiting prompt." }]);
     setTelemetry(null);
     sessionStorage.removeItem("chatMessages");
     sessionStorage.removeItem("chatTelemetry");
+    sessionStorage.removeItem("chatSessionId");
+    setSessionId(getOrCreateSessionId());
   };
 
   const handleSend = async () => {
@@ -57,30 +91,45 @@ export default function CommandCenter() {
     
     const userMessage = input;
     setInput("");
-    setMessages(prev => [...prev, { role: "user", content: userMessage }]);
+    setMessages((prev) => [...prev, { role: "user", content: userMessage }]);
     
     setIsLoading(true);
     setTelemetry(null); 
 
     try {
-      const response = await fetch("http://localhost:8000/api/v1/chat", {
+      const response = await fetch(`${API_BASE_URL}/api/v1/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt: userMessage, session_id: "demo-session-123" }),
+        body: JSON.stringify({ prompt: userMessage, session_id: sessionId }),
       });
       
-      if (!response.ok) throw new Error("HTTP Error");
+      if (!response.ok) {
+        const errBody = (await response.json().catch(() => ({}))) as { detail?: string };
+        throw new Error(errBody.detail || `HTTP Error ${response.status}`);
+      }
 
-      const data = await response.json();
-      setMessages(prev => [...prev, { role: "system", content: data.response }]);
+      const data = (await response.json()) as { response: string; metadata: RequestTelemetry };
+      setMessages((prev) => [...prev, { role: "system", content: data.response }]);
       setTelemetry(data.metadata);
       
     } catch (error) {
-      setMessages(prev => [...prev, { role: "system", content: "ERROR: Connection failed. Is the Uvicorn backend running?" }]);
+      console.error("Chat request failed:", error);
+      const message =
+        error instanceof Error
+          ? `ERROR: ${error.message}`
+          : "ERROR: Connection failed. Is the Uvicorn backend running?";
+      setMessages((prev) => [...prev, { role: "system", content: message }]);
     } finally {
       setIsLoading(false);
     }
   };
+
+  const isInputBlocked = telemetry?.source === "input_guardrail";
+  const isOutputBlocked = telemetry?.source === "output_guardrail_blocked";
+  const isPiiDetected = Boolean(
+    telemetry?.pii_detected || telemetry?.source === "local_rtx_4050_privacy_lock"
+  );
+  const isAuditEnqueued = Boolean(telemetry?.audit_enqueued);
 
   return (
     <div className="flex h-full w-full bg-zinc-950 p-6 gap-6 overflow-hidden text-zinc-100 font-sans">
@@ -92,7 +141,14 @@ export default function CommandCenter() {
             <Terminal className="h-4 w-4 text-emerald-400" />
             Prompt Interface
           </CardTitle>
-          <Button variant="ghost" size="icon" onClick={clearChat} className="h-6 w-6 text-zinc-500 hover:text-rose-400 hover:bg-rose-400/10">
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={clearChat}
+            title="Clear local transcript & start new session (Redis history preserved)"
+            aria-label="Clear local transcript and start new session"
+            className="h-6 w-6 text-zinc-500 hover:text-rose-400 hover:bg-rose-400/10"
+          >
             <Trash2 className="h-4 w-4" />
           </Button>
         </CardHeader>
@@ -102,7 +158,7 @@ export default function CommandCenter() {
           
           {/* FIX: Replaced shadcn ScrollArea with strict tailwind scrolling container */}
           <div className="flex-1 overflow-y-auto pr-2 mb-4 space-y-4 custom-scrollbar">
-            {messages.map((msg: any, i: number) => (
+            {messages.map((msg, i) => (
               <div key={i} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
                 <div className={`px-4 py-2.5 rounded-lg max-w-[85%] text-sm leading-relaxed ${
                   msg.role === 'user'
@@ -148,29 +204,40 @@ export default function CommandCenter() {
           
           <div className="space-y-8">
             
-            {/* Step 1: PII Scanner */}
+            {/* Step 1: PII & Input Guardrail */}
             <div className="flex items-start gap-5">
               <div className="mt-0.5 bg-zinc-800 p-2.5 rounded-lg border border-zinc-700/50 shadow-sm">
-                <Shield className={`h-4 w-4 ${isLoading ? 'text-zinc-500 animate-pulse' : 'text-emerald-400'}`} />
+                <Shield className={`h-4 w-4 ${isLoading ? 'text-zinc-500 animate-pulse' : isInputBlocked || isOutputBlocked || isPiiDetected ? 'text-rose-400' : 'text-emerald-400'}`} />
               </div>
               <div className="flex-1">
                 <div className="flex justify-between items-center mb-1.5">
-                  <h4 className="text-sm font-medium text-zinc-200">PII Scanner</h4>
+                  <h4 className="text-sm font-medium text-zinc-200">PII & Security Guardrail</h4>
                   {isLoading ? (
                     <Badge className="bg-zinc-500/10 text-zinc-500 border-zinc-500/20 font-medium animate-pulse">Scanning...</Badge>
                   ) : telemetry ? (
-                    <Badge className={telemetry.source === "local_rtx_4050_privacy_lock" ? "bg-rose-500/10 text-rose-400 border-rose-500/20 font-medium" : "bg-emerald-500/10 text-emerald-400 border-emerald-500/20 font-medium"}>
-                      {telemetry.source === "local_rtx_4050_privacy_lock" ? "Violation Caught" : "Passed"}
+                    <Badge className={isInputBlocked || isOutputBlocked || isPiiDetected ? "bg-rose-500/10 text-rose-400 border-rose-500/20 font-medium" : "bg-emerald-500/10 text-emerald-400 border-emerald-500/20 font-medium"}>
+                      {isInputBlocked
+                        ? "Input Blocked"
+                        : isOutputBlocked
+                          ? "Output Blocked"
+                          : isPiiDetected
+                            ? "PII Masked"
+                            : "Passed"}
                     </Badge>
                   ) : (
                     <Badge className="bg-zinc-800 text-zinc-500 border-zinc-700 font-medium">Standby</Badge>
                   )}
                 </div>
-                {/* FIX: Dynamic Truthful Subtext */}
                 <p className="text-xs text-zinc-500 leading-relaxed">
-                  {telemetry?.source === "local_rtx_4050_privacy_lock" 
-                    ? "Sensitive data detected. Payload masked and circuit locked to local GPU." 
-                    : "No sensitive financial or personal data detected in prompt payload."}
+                  {isInputBlocked
+                    ? "Request blocked by inbound prompt-injection guardrail before routing."
+                    : isOutputBlocked
+                      ? "Response intercepted by outbound schema or safety guardrail."
+                      : isPiiDetected
+                        ? `Sensitive data detected${telemetry?.pii_types?.length ? ` (${telemetry.pii_types.join(", ")})` : ""}. Payload masked, cache bypassed, and routed to local GPU.`
+                        : telemetry
+                          ? "No sensitive financial or personal data detected in prompt payload."
+                          : "Awaiting prompt for inbound security and PII scanning."}
                 </p>
               </div>
             </div>
@@ -208,14 +275,32 @@ export default function CommandCenter() {
                   {isLoading ? (
                     <Badge className="bg-zinc-500/10 text-zinc-500 border-zinc-500/20 font-medium animate-pulse">Querying...</Badge>
                   ) : telemetry ? (
-                    <Badge className={telemetry.cache_hit ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/20" : "bg-amber-500/10 text-amber-400 border-amber-500/20 font-medium"}>
-                      {telemetry.cache_hit ? "Cache Hit" : "Cache Miss"}
+                    <Badge className={
+                      telemetry.cache_hit
+                        ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/20"
+                        : isPiiDetected || isInputBlocked
+                          ? "bg-zinc-500/10 text-zinc-400 border-zinc-500/20 font-medium"
+                          : "bg-amber-500/10 text-amber-400 border-amber-500/20 font-medium"
+                    }>
+                      {telemetry.cache_hit
+                        ? "Cache Hit"
+                        : isPiiDetected || isInputBlocked
+                          ? "Bypassed"
+                          : "Cache Miss"}
                     </Badge>
                   ) : (
                     <Badge className="bg-zinc-800 text-zinc-500 border-zinc-700 font-medium">Standby</Badge>
                   )}
                 </div>
-                <p className="text-xs text-zinc-500 leading-relaxed">Threshold 0.90 required. Proceeding to orchestration.</p>
+                <p className="text-xs text-zinc-500 leading-relaxed">
+                  {telemetry?.cache_hit
+                    ? `Exact semantic match${telemetry.cache_score !== undefined ? ` (score ${telemetry.cache_score.toFixed(2)})` : ""}. Returned cached response without GPU inference.`
+                    : isPiiDetected
+                      ? "Global vector cache bypassed to prevent cross-user privacy leakage."
+                      : isInputBlocked
+                        ? "Cache lookup skipped due to inbound security block."
+                        : "Threshold 0.90 required for exact hit; 0.75-0.89 injects RAG context."}
+                </p>
               </div>
             </div>
             <Separator className="bg-zinc-800/60" />
@@ -236,7 +321,11 @@ export default function CommandCenter() {
                     <Badge className="bg-zinc-800 text-zinc-500 border-zinc-700 font-medium">Standby</Badge>
                   )}
                 </div>
-                <p className="text-xs text-zinc-500 leading-relaxed">Hardware accelerated path selected to minimize latency.</p>
+                <p className="text-xs text-zinc-500 leading-relaxed">
+                  {telemetry
+                    ? `Execution source: ${telemetry.source}${telemetry.confidence !== undefined ? ` • Confidence: ${(telemetry.confidence * 100).toFixed(1)}%` : ""}`
+                    : "Hybrid router selects local RTX 4050, Groq Cloud, or semantic cache."}
+                </p>
               </div>
             </div>
             <Separator className="bg-zinc-800/60" />
@@ -244,7 +333,7 @@ export default function CommandCenter() {
             {/* Step 5: Background Audit */}
             <div className="flex items-start gap-5">
               <div className="mt-0.5 bg-zinc-800 p-2.5 rounded-lg border border-zinc-700/50 shadow-sm">
-                <CheckCircle2 className={`h-4 w-4 ${isLoading ? 'text-zinc-500 animate-pulse' : 'text-zinc-400'}`} />
+                <CheckCircle2 className={`h-4 w-4 ${isLoading ? 'text-zinc-500 animate-pulse' : isAuditEnqueued ? 'text-emerald-400' : 'text-zinc-400'}`} />
               </div>
               <div className="flex-1">
                 <div className="flex justify-between items-center mb-1.5">
@@ -252,12 +341,20 @@ export default function CommandCenter() {
                   {isLoading ? (
                     <Badge className="bg-zinc-500/10 text-zinc-500 border-zinc-500/20 font-medium animate-pulse">Pending</Badge>
                   ) : telemetry ? (
-                    <Badge className="bg-zinc-500/10 text-zinc-400 border-zinc-500/20 font-medium">Saved</Badge>
+                    <Badge className="bg-zinc-500/10 text-zinc-400 border-zinc-500/20 font-medium">
+                      {isAuditEnqueued ? "Enqueued" : "Skipped"}
+                    </Badge>
                   ) : (
                     <Badge className="bg-zinc-800 text-zinc-500 border-zinc-700 font-medium">Standby</Badge>
                   )}
                 </div>
-                <p className="text-xs text-zinc-500 leading-relaxed">Telemetry metrics asynchronously pushed to audit queue.</p>
+                <p className="text-xs text-zinc-500 leading-relaxed">
+                  {telemetry
+                    ? isAuditEnqueued
+                      ? "Response handed off to Celery background audit queue."
+                      : "Audit queue skipped (cache hit, guardrail block, or fallback response)."
+                    : "Eligible responses are asynchronously pushed to the Celery audit queue."}
+                </p>
               </div>
             </div>
 

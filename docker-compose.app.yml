@@ -1,0 +1,78 @@
+# Overlay Compose file adding containerized FastAPI, Celery worker, and React frontend.
+# Usage (NOT run automatically in Phase 5 to avoid pulling base images or recreating live containers):
+#   docker compose -f docker-compose.yml -f docker-compose.app.yml up -d --build
+#
+# NOTE: On Windows RTX 4050 hybrid setups, running FastAPI/Celery natively on D:\projects\ai-orchestrator\venv
+# against containerized Redis/Qdrant/Prometheus/Grafana/Alertmanager avoids CUDA container image bloat.
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: orchestrator_api
+    ports:
+      - "8000:8000"
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - QDRANT_URL=http://qdrant:6333
+      - PROMETHEUS_URL=http://prometheus:9090
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - GROQ_MODEL=${GROQ_MODEL:-openai/gpt-oss-20b}
+      - GROQ_TIMEOUT_SECONDS=${GROQ_TIMEOUT_SECONDS:-15.0}
+      - ADMIN_API_KEY=${ADMIN_API_KEY:-}
+      - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-http://localhost:5173,http://localhost:8080}
+      - HF_HOME=/models/hf_cache
+      - TORCH_HOME=/models/hf_cache/torch
+      - OTEL_ENABLED=${OTEL_ENABLED:-true}
+      - OTEL_EXPORTER=${OTEL_EXPORTER:-none}
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      - POSTGRES_ENABLED=${POSTGRES_ENABLED:-false}
+      - DATABASE_URL=${DATABASE_URL:-}
+    volumes:
+      - ./hf_cache:/models/hf_cache
+    depends_on:
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    restart: unless-stopped
+
+  celery-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: orchestrator_celery
+    command: ["celery", "-A", "app.tasks", "worker", "--loglevel=info", "--concurrency=2"]
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - QDRANT_URL=http://qdrant:6333
+      - HF_HOME=/models/hf_cache
+      - TORCH_HOME=/models/hf_cache/torch
+      - OTEL_ENABLED=${OTEL_ENABLED:-true}
+      - OTEL_EXPORTER=${OTEL_EXPORTER:-none}
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      - POSTGRES_ENABLED=${POSTGRES_ENABLED:-false}
+      - DATABASE_URL=${DATABASE_URL:-}
+    volumes:
+      - ./hf_cache:/models/hf_cache
+    depends_on:
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./ai-orchestrator-console
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+    container_name: orchestrator_console
+    ports:
+      - "8080:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped

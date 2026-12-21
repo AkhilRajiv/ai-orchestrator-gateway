@@ -1,0 +1,32 @@
+# Core API & config
+fastapi==0.136.3
+uvicorn[standard]==0.48.0
+pydantic==2.13.4
+pydantic-settings==2.14.1
+python-dotenv==1.2.2
+httpx==0.28.1
+requests==2.34.2
+
+# Cache, queue, broker & cloud LLM
+redis==8.0.0
+celery==5.6.3
+qdrant-client==1.18.0
+groq==1.4.0
+
+# Local ML & NLP (GPU build of PyTorch is installed from CUDA index when using RTX 4050)
+numpy==2.4.6
+torch==2.5.1
+transformers==5.9.0
+accelerate==1.13.0
+sentence-transformers==5.5.1
+
+# Observability & tracing
+prometheus-client==0.25.0
+prometheus-fastapi-instrumentator==8.0.0
+opentelemetry-api==1.42.1
+opentelemetry-sdk==1.42.1
+opentelemetry-semantic-conventions==0.63b1
+
+# Optional extras (install on D: drive venv only when enabling these integrations):
+# psycopg[binary]                         # Required for POSTGRES_ENABLED=true
+# opentelemetry-exporter-otlp-proto-http  # Required for OTEL_EXPORTER=otlp

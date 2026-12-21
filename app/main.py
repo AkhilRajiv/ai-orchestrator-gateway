@@ -1,279 +1,724 @@
 import os
+from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 
 # --- 0. FORCE SYSTEM ENVIRONMENT LOCK ---
-# Must happen before any other imports so Hugging Face respects the D: drive rule
+# Must happen before any other imports so Hugging Face / PyTorch respect the D: drive rule
 load_dotenv()
+os.environ.setdefault("HF_HOME", r"D:\projects\ai-orchestrator\hf_cache")
+os.environ.setdefault("TORCH_HOME", r"D:\projects\ai-orchestrator\hf_cache\torch")
 print(f"🔒 Gateway Storage Lock: Routing all AI models to: {os.environ.get('HF_HOME')}")
 
-# V4 UPGRADE: Import both input and output guardrails
-from app.guardrail import input_guardrail, guardrail
+import asyncio
 import time
-import asyncio 
+from typing import List, Optional
 from uuid import uuid4
 from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from fastapi.middleware.cors import CORSMiddleware # <--- ADDED CORS IMPORT
 from prometheus_fastapi_instrumentator import Instrumentator
-from prometheus_client import Gauge
 import redis.asyncio as redis
-from app.config import settings
-from app.schemas import ChatRequest, ChatResponse
-from app.nlp import mask_pii, classifier
+
 from app.cache import vector_cache
-from app.local_ml import LocalInferenceEngine 
+from app.config import settings
+from app.database import audit_store
+from app.dlq import configure_dlq_dependencies, router as dlq_router
+from app.guardrail import guardrail, input_guardrail
+from app.local_ml import LocalInferenceEngine
+from app.metrics import (
+    CACHE_EVENTS_COUNTER,
+    DLQ_SIZE_GAUGE,
+    record_chat_metrics,
+    record_circuit_breaker_metric,
+)
+from app.nlp import classifier, detect_and_mask_pii, normalize_intent_category
+from app.observability import (
+    configure_observability_dependencies,
+    router as observability_router,
+)
 from app.router import HybridRouter
+from app.schemas import ChatRequest, ChatResponse
 from app.tasks import audit_and_cache_response
-
-app = FastAPI(
-    title=settings.PROJECT_NAME,
-    version=settings.VERSION,
-    description="Universal AI Response Orchestrator Gateway (Hybrid Edition)"
+from app.tracing import (
+    configure_tracing,
+    get_current_trace_id_hex,
+    inject_trace_context,
+    start_span,
 )
 
-# --- ADDED: CORS MIDDLEWARE FOR REACT FRONTEND ---
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:5173"], 
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Initialize OpenTelemetry SDK safely (no network calls unless OTEL_EXPORTER=otlp)
+configure_tracing()
 
-Instrumentator().instrument(app).expose(app)
-
-# --- V4 CUSTOM METRICS ---
-GPU_SATURATION_GAUGE = Gauge('orchestrator_gpu_saturation', 'Is the RTX 4050 actively processing? (1=Busy, 0=Idle)')
-DLQ_SIZE_GAUGE = Gauge('orchestrator_dlq_size', 'Number of failed AI responses in the Dead Letter Queue')
-background_tasks = set()
-
-@app.on_event("startup")
-async def start_metrics_heartbeat():
-    """Background task to continuously update custom metrics every second."""
-    async def update_gauges():
-        print("💓 Metrics Heartbeat Started!") 
-        while True:
-            active_gpu_tasks = settings.SEMAPHORE_LIMIT - gpu_semaphore._value
-            GPU_SATURATION_GAUGE.set(active_gpu_tasks)
-            try:
-                dlq_len = await redis_client.llen("dead_letter_queue")
-                DLQ_SIZE_GAUGE.set(dlq_len)
-            except Exception:
-                pass
-            await asyncio.sleep(1) 
-    task = asyncio.create_task(update_gauges())
-    background_tasks.add(task)
+RATE_LIMIT_EXEMPT_PATHS = frozenset({
+    "/health",
+    "/ready",
+    "/metrics",
+    "/docs",
+    "/openapi.json",
+    "/redoc",
+})
 
 redis_client = redis.from_url(settings.REDIS_URL, decode_responses=True)
 
 # --- 1. BOOT THE BRAIN ---
 print("\n⏳ Gateway Starting: Loading AI Model into RTX 4050 VRAM...")
 local_llm = LocalInferenceEngine()
-model_router = HybridRouter(local_llm, redis_client) 
+model_router = HybridRouter(local_llm, redis_client)
 
-# --- 2. VRAM CONCURRENCY LOCK ---
-gpu_semaphore = asyncio.Semaphore(settings.SEMAPHORE_LIMIT) 
+# --- 2. VRAM CONCURRENCY LOCK (single-flight default = 1 for RTX 4050) ---
+gpu_semaphore = asyncio.Semaphore(settings.SEMAPHORE_LIMIT)
+
+# Wire shared runtime dependencies into Observability & DLQ API routers
+configure_observability_dependencies(
+    redis_client=redis_client,
+    vector_cache=vector_cache,
+    local_llm=local_llm,
+    model_router=model_router,
+    gpu_semaphore=gpu_semaphore,
+)
+configure_dlq_dependencies(
+    redis_client=redis_client,
+    audit_task=audit_and_cache_response,
+)
+
+background_tasks: set[asyncio.Task] = set()
+
+
+async def _dlq_metrics_heartbeat() -> None:
+    """Updates DLQ size and circuit-breaker gauges every second. GPU gauges are owned by HybridRouter."""
+    print("💓 Metrics Heartbeat Started!")
+    try:
+        while True:
+            try:
+                dlq_len = await redis_client.llen(settings.DLQ_REDIS_KEY)
+                DLQ_SIZE_GAUGE.set(dlq_len)
+                raw_state = await redis_client.get("circuit_breaker:groq:state")
+                record_circuit_breaker_metric(raw_state if raw_state else "CLOSED")
+            except Exception:
+                pass
+            await asyncio.sleep(1)
+    except asyncio.CancelledError:
+        return
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Optional PostgreSQL schema initialization (silently skipped when disabled)
+    audit_store.init_schema()
+    task = asyncio.create_task(_dlq_metrics_heartbeat())
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        try:
+            await redis_client.aclose()
+        except Exception:
+            pass
+
+
+app = FastAPI(
+    title=settings.PROJECT_NAME,
+    version=settings.VERSION,
+    description="Universal AI Response Orchestrator Gateway (Hybrid Edition)",
+    lifespan=lifespan,
+)
+
+
+@app.exception_handler(Exception)
+async def _safe_unhandled_exception_handler(request: Request, _exc: Exception):
+    """Prevents stack traces, secrets, or sensitive prompt text from leaking in 500 responses."""
+    trace_id = getattr(request.state, "trace_id", "unknown")
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "Internal gateway error.",
+            "trace_id": trace_id,
+        },
+        headers={"X-Trace-Id": trace_id},
+    )
+
+app.include_router(observability_router)
+app.include_router(dlq_router)
+
+Instrumentator().instrument(app).expose(app)
+
+
+def build_chat_metadata(
+    *,
+    source: str,
+    intent_category: str,
+    confidence: float,
+    reason_codes: List[str],
+    requires_action: bool,
+    cache_hit: bool,
+    pii_detected: bool,
+    trace_id: str,
+    audit_enqueued: bool = False,
+    cache_score: Optional[float] = None,
+    pii_types: Optional[List[str]] = None,
+    status: Optional[str] = None,
+) -> dict:
+    """Produces a consistent metadata schema across cache hits, misses, blocks, and fallbacks."""
+    metadata = {
+        "source": source,
+        "intent_category": intent_category,
+        "confidence": round(max(0.0, min(1.0, float(confidence))), 4),
+        "reason_codes": list(reason_codes),
+        "requires_action": bool(requires_action),
+        "cache_hit": bool(cache_hit),
+        "pii_detected": bool(pii_detected),
+        "pii_types": list(pii_types or []),
+        "audit_enqueued": bool(audit_enqueued),
+        "trace_id": trace_id,
+    }
+    if cache_score is not None:
+        metadata["cache_score"] = round(float(cache_score), 4)
+    if status is not None:
+        metadata["status"] = status
+    return metadata
+
+
+def _finalize_chat_observation(
+    *,
+    start_perf: float,
+    trace_id: str,
+    session_id: str,
+    outcome: str,
+    metadata: dict,
+) -> None:
+    latency_s = max(0.0, time.perf_counter() - start_perf)
+    record_chat_metrics(
+        trace_id=trace_id,
+        outcome=outcome,
+        source=metadata["source"],
+        intent_category=metadata["intent_category"],
+        cache_hit=metadata["cache_hit"],
+        pii_detected=metadata["pii_detected"],
+        pii_types=metadata.get("pii_types", []),
+        latency_seconds=latency_s,
+        confidence=metadata["confidence"],
+        reason_codes=metadata["reason_codes"],
+    )
+    # Optional durable PII-free audit record in PostgreSQL (no-op when disabled)
+    audit_store.record_request_audit(
+        trace_id=trace_id,
+        session_id=session_id,
+        intent_category=metadata["intent_category"],
+        execution_source=metadata["source"],
+        outcome=outcome,
+        cache_hit=metadata["cache_hit"],
+        pii_detected=metadata["pii_detected"],
+        pii_types=metadata.get("pii_types", []),
+        confidence=metadata["confidence"],
+        requires_action=metadata["requires_action"],
+        latency_ms=latency_s * 1000.0,
+        reason_codes=metadata["reason_codes"],
+    )
+
+
+def parse_session_messages(
+    raw_history: List[str],
+    max_chars: Optional[int] = None,
+) -> List[dict[str, str]]:
+    """
+    Converts Redis 'User: ...' / 'AI: ...' strings into chronological structured
+    {'role': 'user'|'assistant', 'content': ...} messages for native chat templates.
+    - Deduplicates consecutive identical turns.
+    - Enforces complete user->assistant pairs (no orphans).
+    - Trims oldest turns first when exceeding max_chars context budget.
+    """
+    budget = settings.SESSION_HISTORY_MAX_CHARS if max_chars is None else int(max_chars)
+    parsed: List[dict[str, str]] = []
+    for entry in raw_history or []:
+        if not isinstance(entry, str):
+            continue
+        if entry.startswith("User: "):
+            role, content = "user", entry[6:].strip()
+        elif entry.startswith("AI: "):
+            role, content = "assistant", entry[4:].strip()
+        else:
+            continue
+        if not content:
+            continue
+        parsed.append({"role": role, "content": content})
+
+    # Keep only valid chronological user -> assistant pairs
+    pairs: List[tuple[dict[str, str], dict[str, str]]] = []
+    i = 0
+    while i < len(parsed) - 1:
+        if parsed[i]["role"] == "user" and parsed[i + 1]["role"] == "assistant":
+            pair = (parsed[i], parsed[i + 1])
+            # Drop consecutive duplicate turns
+            if not pairs or (
+                pairs[-1][0]["content"] != pair[0]["content"]
+                or pairs[-1][1]["content"] != pair[1]["content"]
+            ):
+                pairs.append(pair)
+            i += 2
+        else:
+            i += 1
+
+    # Retain newest complete pairs within character budget
+    selected: List[tuple[dict[str, str], dict[str, str]]] = []
+    total_chars = 0
+    for pair in reversed(pairs):
+        pair_chars = len(pair[0]["content"]) + len(pair[1]["content"])
+        if selected and total_chars + pair_chars > budget:
+            break
+        selected.append(pair)
+        total_chars += pair_chars
+    selected.reverse()
+
+    messages: List[dict[str, str]] = []
+    for user_msg, ai_msg in selected:
+        messages.append(user_msg)
+        messages.append(ai_msg)
+    return messages
+
+
+async def get_recent_session_history(session_key: str) -> List[str]:
+    """
+    Reads the newest N retained messages from Redis (tail of the RPUSH list)
+    and guarantees complete User/AI turn pairs.
+    """
+    read_count = max(2, settings.SESSION_HISTORY_READ_MESSAGES)
+    if read_count % 2 != 0:
+        read_count -= 1
+    history = list(await redis_client.lrange(session_key, -read_count, -1))
+    if len(history) % 2 != 0:
+        history = history[1:]
+    return history
+
+
+async def append_session_turn(session_key: str, user_text: str, ai_text: str) -> None:
+    """Appends one complete User/AI turn to Redis and trims to the latest window."""
+    max_messages = max(2, settings.SESSION_HISTORY_MAX_MESSAGES)
+    if max_messages % 2 != 0:
+        max_messages += 1
+    await redis_client.rpush(session_key, f"User: {user_text}", f"AI: {ai_text}")
+    await redis_client.ltrim(session_key, -max_messages, -1)
+    await redis_client.expire(session_key, settings.SESSION_TTL_SECONDS)
+
 
 # --- STAGE 1: Defense Middleware ---
+# Registered BEFORE CORSMiddleware so CORSMiddleware wraps this middleware (outermost),
+# guaranteeing that even HTTP 429 responses include CORS headers.
 @app.middleware("http")
 async def gateway_defense_middleware(request: Request, call_next):
-    client_ip = request.client.host
-    redis_key = f"rate_limit:{client_ip}"
-    try:
-        request_count = await redis_client.incr(redis_key)
-        if request_count == 1:
-            await redis_client.expire(redis_key, 60)
-        if request_count > settings.RATE_LIMIT_PER_MINUTE:
-            return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded."})
-    except Exception as e:
-        print(f"Redis warning: {e}")
-
-    trace_id = str(uuid4())
-    request.state.trace_id = trace_id
+    path = request.url.path
     start_time = time.perf_counter()
-    response = await call_next(request)
-    process_time = time.perf_counter() - start_time
-    response.headers["X-Trace-Id"] = trace_id
-    response.headers["X-Process-Time-Sec"] = str(round(process_time, 4))
-    return response
+
+    with start_span(
+        f"http.{request.method} {path}",
+        {"http.method": request.method, "http.route": path},
+    ) as span:
+        otel_trace_id = get_current_trace_id_hex()
+        trace_id = otel_trace_id or str(uuid4())
+        request.state.trace_id = trace_id
+        span.set_attribute("orchestrator.trace_id", trace_id)
+
+        should_rate_limit = (
+            request.method != "OPTIONS"
+            and path not in RATE_LIMIT_EXEMPT_PATHS
+            and not path.startswith(f"{settings.API_V1_STR}/observability")
+            and not path.startswith(f"{settings.API_V1_STR}/dlq")
+        )
+
+        if should_rate_limit:
+            client_ip = (
+                request.client.host
+                if request.client is not None and request.client.host
+                else "unknown"
+            )
+            redis_key = f"rate_limit:{client_ip}"
+            try:
+                request_count = await redis_client.incr(redis_key)
+                if request_count == 1:
+                    await redis_client.expire(redis_key, 60)
+                if request_count > settings.RATE_LIMIT_PER_MINUTE:
+                    process_time = time.perf_counter() - start_time
+                    span.set_attribute("http.status_code", 429)
+                    return JSONResponse(
+                        status_code=429,
+                        content={"detail": "Rate limit exceeded."},
+                        headers={
+                            "X-Trace-Id": trace_id,
+                            "X-Process-Time-Sec": str(round(process_time, 4)),
+                        },
+                    )
+            except Exception as e:
+                print(f"Redis warning: {e}")
+
+        response = await call_next(request)
+        process_time = time.perf_counter() - start_time
+        span.set_attribute("http.status_code", response.status_code)
+        response.headers["X-Trace-Id"] = trace_id
+        response.headers["X-Process-Time-Sec"] = str(round(process_time, 4))
+        return response
+
+
+# --- CORS MIDDLEWARE (added AFTER http middleware so it executes outermost) ---
+_allowed_origins = [
+    origin.strip()
+    for origin in settings.CORS_ALLOWED_ORIGINS.split(",")
+    if origin.strip()
+] or ["http://localhost:5173"]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_allowed_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 
 @app.get("/health")
 async def health_check():
     return {"status": "alive", "version": settings.VERSION}
 
+
 @app.get("/ready")
 async def readiness_check():
     try:
-        vector_cache.client.get_collections()
-        qdrant_status = "connected"
-    except:
-        qdrant_status = "disconnected"
-    return {
-        "status": "ready", 
-        "redis": "connected", 
-        "qdrant": qdrant_status, 
-        "gpu_device": local_llm.device,
-        "gpu_is_busy": gpu_semaphore.locked()
-    }
-
-# --- STAGE 2, 3, 4, 8 & 11: The Ultimate Enterprise Pipeline ---
-@app.post(f"{settings.API_V1_STR}/chat", response_model=ChatResponse)
-async def chat_endpoint(request: ChatRequest, fast_req: Request):
-    current_trace_id = getattr(fast_req.state, "trace_id", "unknown")
-    
-    # --- PASS 1: INBOUND SECURITY GUARDRAIL ---
-    # Block prompt injections before wasting compute cycles
-    is_safe_input, input_violations = input_guardrail.verify_input(request.prompt)
-    if not is_safe_input:
-        print(f"🛑 [GUARDRAIL] Blocked inbound request: {input_violations}")
-        return ChatResponse(
-            response="Request blocked due to security policy violation.",
-            metadata={
-                "source": "input_guardrail",
-                "intent_category": "security_violation",
-                "confidence": 0.0,
-                "reason_codes": input_violations,
-                "requires_action": False,
-                "cache_hit": False,
-                "trace_id": current_trace_id
-            }
-        )
-
-    # 1. Scrub PII & Classify Intent
-    safe_prompt = mask_pii(request.prompt)
-    intent_data = classifier.classify(safe_prompt)
-    prompt_embedding = classifier.model.encode([safe_prompt])[0].tolist()
-    
-    # --- V4 UPGRADE: THREE-TIER SEMANTIC ROUTER ---
-    NEAR_MISS_THRESHOLD = 0.75
-    EXACT_MATCH_THRESHOLD = settings.CACHE_SIMILARITY_THRESHOLD 
-    
-    cached_result = vector_cache.search_cache(
-        query_embedding=prompt_embedding,
-        threshold=NEAR_MISS_THRESHOLD
-    )
-    
-    rag_context = ""
-    
-    if cached_result:
-        hit_score = cached_result["score"]
-        hit_payload = cached_result["payload"]
-        
-        # TIER 1: Exact Match (Bypass Inference)
-        if hit_score >= EXACT_MATCH_THRESHOLD:
-            print(f"🎯 [CACHE] Exact match found (Score: {hit_score:.4f}). Bypassing GPU.")
-            return ChatResponse(
-                response=hit_payload["response"],
-                metadata={
-                    "source": "qdrant_semantic_cache",
-                    "intent_category": intent_data["category"],
-                    "cache_hit": True,
-                    "trace_id": current_trace_id
-                }
-            )
-        
-        # TIER 2: Near-Miss RAG Injection
-        else:
-            print(f"🧠 [RAG] Near-miss found (Score: {hit_score:.4f}). Injecting historical context to ground the AI.")
-            rag_context = (
-                "\n\n[RETRIEVED KNOWLEDGE BASE]:\n"
-                "Use the following verified historical data to ground your answer. Do not contradict this information:\n"
-                f"{hit_payload['response']}\n\n"
-            )
-    
-    # 3. Dynamic Prompting
-    if intent_data["category"] == "financial_policy":
-        base_system_context = "You are a universal AI assistant. The user is asking about billing, refunds, or policy. Be precise."
-    elif intent_data["category"] == "technical_support":
-        base_system_context = "You are a universal AI technical support assistant. Provide clear troubleshooting advice."
-    else:
-        base_system_context = "You are a universal, helpful AI assistant. Answer general questions politely."
-
-    # --- STAGE 11: REDIS SESSION MEMORY INJECTION ---
-    session_key = f"session:{request.session_id}"
-    previous_history = await redis_client.lrange(session_key, 0, 4) 
-    
-    history_context = ""
-    if previous_history:
-        history_context = "Here is our recent conversation history for context:\n" + "\n".join(previous_history) + "\n\n"
-
-    # Merge Memory + RAG Data + Base Instructions
-    system_context = history_context + rag_context + base_system_context
+        redis_ok = bool(await redis_client.ping())
+        redis_status = "connected" if redis_ok else "disconnected"
+    except Exception:
+        redis_status = "disconnected"
 
     try:
-        has_pii = safe_prompt != request.prompt
-        intent_confidence = intent_data.get("confidence", 1.0)
-        
-        # --- STAGE 8 & V4 DECISION ENGINE ---
-        raw_ai_text, execution_source, math_confidence, reason_codes = await model_router.generate_response(
-            user_prompt=safe_prompt,
-            system_context=system_context,
-            has_pii=has_pii,
-            confidence_score=intent_confidence, 
-            gpu_semaphore=gpu_semaphore,
-            intent_category=intent_data["category"]
+        vector_cache.client.get_collections()
+        qdrant_status = "connected"
+    except Exception:
+        qdrant_status = "disconnected"
+
+    is_ready = redis_status == "connected" and qdrant_status == "connected"
+    payload = {
+        "status": "ready" if is_ready else "degraded",
+        "redis": redis_status,
+        "qdrant": qdrant_status,
+        "gpu_device": local_llm.device,
+        "gpu_is_busy": gpu_semaphore.locked(),
+    }
+    return JSONResponse(status_code=200 if is_ready else 503, content=payload)
+
+
+# --- STAGE 2, 3, 4, 8 & 11: The Enterprise Pipeline ---
+@app.post(f"{settings.API_V1_STR}/chat", response_model=ChatResponse)
+async def chat_endpoint(request: ChatRequest, fast_req: Request):
+    start_perf = time.perf_counter()
+    current_trace_id = getattr(fast_req.state, "trace_id", "unknown")
+
+    # --- PASS 1: INBOUND SECURITY GUARDRAIL ---
+    with start_span("guardrail.input_check") as gr_span:
+        is_safe_input, input_violations = input_guardrail.verify_input(request.prompt)
+        gr_span.set_attribute("guardrail.safe", bool(is_safe_input))
+        gr_span.set_attribute("guardrail.violations", input_violations)
+
+    if not is_safe_input:
+        print(f"🛑 [GUARDRAIL] Blocked inbound request: {input_violations}")
+        CACHE_EVENTS_COUNTER.labels(result="bypassed_blocked").inc()
+        meta = build_chat_metadata(
+            source="input_guardrail",
+            intent_category="security_violation",
+            confidence=0.0,
+            reason_codes=input_violations,
+            requires_action=False,
+            cache_hit=False,
+            pii_detected=False,
+            audit_enqueued=False,
+            trace_id=current_trace_id,
+        )
+        _finalize_chat_observation(
+            start_perf=start_perf,
+            trace_id=current_trace_id,
+            session_id=request.session_id,
+            outcome="blocked",
+            metadata=meta,
+        )
+        return ChatResponse(
+            response="Request blocked due to security policy violation.",
+            metadata=meta,
         )
 
-        # --- PASS 2: OUTBOUND GUARDRAIL VALIDATION ---
-        structured_data = guardrail.enforce_json_schema(raw_ai_text)
-        
-        # --- V4 OVERRIDE: STRIP THE LLM OF SELF-JUDGMENT ---
-        structured_data.confidence_score = math_confidence
-        
-        # --- V4 UPGRADE: GUARDRAIL ERROR CATCH ---
-        # If the guardrail triggered a fallback state, skip caching and memory!
-        if structured_data.intent_category == "error":
-            return ChatResponse(
-                response=structured_data.answer,
-                metadata={
-                    "source": "output_guardrail_blocked",
-                    "intent_category": "error",
-                    "confidence": 0.0,
-                    "reason_codes": ["GUARDRAIL_INTERCEPT"],
-                    "requires_action": False,
-                    "cache_hit": False,
-                    "trace_id": current_trace_id
-                }
+    # 1. Detect & scrub PII, then classify intent using canonical taxonomy
+    with start_span("privacy.pii_masking") as pii_span:
+        safe_prompt, pii_types = detect_and_mask_pii(request.prompt)
+        has_pii = bool(pii_types)
+        pii_span.set_attribute("privacy.pii_detected", has_pii)
+        pii_span.set_attribute("privacy.pii_types", pii_types)
+
+    with start_span("nlp.intent_classification") as intent_span:
+        if hasattr(classifier, "classify_with_embedding"):
+            intent_data, prompt_embedding = classifier.classify_with_embedding(safe_prompt)
+        else:
+            intent_data = classifier.classify(safe_prompt)
+            prompt_embedding = classifier.model.encode([safe_prompt])[0].tolist()
+        canonical_intent = normalize_intent_category(intent_data.get("category"))
+        is_followup = bool(intent_data.get("is_followup", False))
+        is_ambiguous = bool(intent_data.get("is_ambiguous", False))
+        intent_span.set_attribute("intent.category", canonical_intent)
+        intent_span.set_attribute("intent.confidence", float(intent_data.get("confidence", 0.0)))
+        intent_span.set_attribute("intent.is_followup", is_followup)
+        intent_span.set_attribute("intent.is_ambiguous", is_ambiguous)
+
+    session_key = f"session:{request.session_id}"
+
+    # --- STAGE 11: LOAD STRUCTURED CONVERSATION HISTORY (before cache check so follow-ups stay contextual) ---
+    try:
+        previous_history_raw = await get_recent_session_history(session_key)
+    except Exception as mem_err:
+        print(f"Redis session memory warning: {mem_err}")
+        previous_history_raw = []
+    structured_history = parse_session_messages(previous_history_raw)
+    bypass_cache_for_followup = is_followup and len(structured_history) > 0
+
+    # --- THREE-TIER SEMANTIC ROUTER ---
+    # Bypassed for PII (prevents cross-user leakage) and active follow-ups (prevents stale/distracting RAG).
+    rag_context = ""
+    if not has_pii and not bypass_cache_for_followup:
+        cached_result = None
+        cache_lookup_failed = False
+        try:
+            with start_span("cache.qdrant_lookup") as cache_span:
+                cached_result = vector_cache.search_cache(
+                    query_embedding=prompt_embedding,
+                    threshold=settings.NEAR_MISS_THRESHOLD,
+                )
+                cache_span.set_attribute("cache.found", bool(cached_result))
+                if cached_result:
+                    cache_span.set_attribute("cache.score", float(cached_result["score"]))
+        except Exception as cache_err:
+            cache_lookup_failed = True
+            print(f"⚠️ [CACHE] Qdrant lookup unavailable (degrading to live inference): {cache_err}")
+            CACHE_EVENTS_COUNTER.labels(result="error").inc()
+
+        if cached_result:
+            hit_score = float(cached_result["score"])
+            hit_payload = cached_result.get("payload") or {}
+
+            # TIER 1: Exact Match (Bypass Inference)
+            if hit_score >= settings.CACHE_SIMILARITY_THRESHOLD and "response" in hit_payload:
+                print(f"🎯 [CACHE] Exact match found (Score: {hit_score:.4f}). Bypassing GPU.")
+                CACHE_EVENTS_COUNTER.labels(result="hit").inc()
+                cached_answer = hit_payload["response"]
+                cached_category = normalize_intent_category(
+                    hit_payload.get("category"), fallback=canonical_intent
+                )
+                cached_confidence = hit_payload.get("confidence_score", 0.90)
+                cached_requires_action = bool(hit_payload.get("requires_action", False))
+
+                try:
+                    await append_session_turn(session_key, safe_prompt, cached_answer)
+                except Exception as mem_err:
+                    print(f"Redis session memory warning: {mem_err}")
+
+                meta = build_chat_metadata(
+                    source="qdrant_semantic_cache",
+                    intent_category=cached_category,
+                    confidence=cached_confidence,
+                    reason_codes=["CACHE_HIT"],
+                    requires_action=cached_requires_action,
+                    cache_hit=True,
+                    pii_detected=False,
+                    audit_enqueued=False,
+                    cache_score=hit_score,
+                    trace_id=current_trace_id,
+                )
+                _finalize_chat_observation(
+                    start_perf=start_perf,
+                    trace_id=current_trace_id,
+                    session_id=request.session_id,
+                    outcome="success",
+                    metadata=meta,
+                )
+                return ChatResponse(response=cached_answer, metadata=meta)
+
+            # TIER 2: Near-Miss RAG Injection
+            elif "response" in hit_payload:
+                CACHE_EVENTS_COUNTER.labels(result="rag_near_miss").inc()
+                print(
+                    f"🧠 [RAG] Near-miss found (Score: {hit_score:.4f}). Injecting historical context to ground the AI."
+                )
+                rag_context = (
+                    "\n\n[RETRIEVED KNOWLEDGE BASE]:\n"
+                    "Use the following verified historical data only if directly relevant to the user's question:\n"
+                    f"{hit_payload['response']}\n\n"
+                )
+            else:
+                CACHE_EVENTS_COUNTER.labels(result="miss").inc()
+        elif not cache_lookup_failed:
+            CACHE_EVENTS_COUNTER.labels(result="miss").inc()
+    elif has_pii:
+        CACHE_EVENTS_COUNTER.labels(result="bypassed_pii").inc()
+        print(f"🔒 [PRIVACY] PII detected ({pii_types}). Bypassing global Qdrant cache lookup & storage.")
+    else:
+        CACHE_EVENTS_COUNTER.labels(result="bypassed_followup").inc()
+        print("💬 [MEMORY] Follow-up question with active session history; bypassing global Qdrant cache/RAG.")
+
+    # 3. Trusted System Prompt ONLY (never mix untrusted user turns into the system role)
+    if canonical_intent == "financial_policy":
+        base_system_context = "You are a universal AI assistant. The user is asking about billing, refunds, or policy. Be precise."
+    elif canonical_intent == "technical_support":
+        base_system_context = "You are a universal AI technical support assistant. Provide clear troubleshooting advice."
+    else:
+        base_system_context = "You are a universal, helpful AI assistant. Answer general questions politely and concisely."
+
+    system_context = base_system_context + rag_context
+
+    try:
+        intent_confidence = intent_data.get("confidence", 1.0)
+
+        raw_ai_text, execution_source, math_confidence, reason_codes = (
+            await model_router.generate_response(
+                user_prompt=safe_prompt,
+                system_context=system_context,
+                has_pii=has_pii,
+                confidence_score=intent_confidence,
+                gpu_semaphore=gpu_semaphore,
+                intent_category=canonical_intent,
+                conversation_history=structured_history,
+                is_followup=is_followup,
+                is_ambiguous=is_ambiguous,
             )
-        
+        )
+
+        # Controlled fallback from local inference failure — never cache or save to memory
+        if execution_source == "fallback_local_error":
+            fallback_data = guardrail.enforce_json_schema(raw_ai_text)
+            meta = build_chat_metadata(
+                source=execution_source,
+                intent_category="error",
+                confidence=0.0,
+                reason_codes=reason_codes,
+                requires_action=False,
+                cache_hit=False,
+                pii_detected=has_pii,
+                pii_types=pii_types,
+                audit_enqueued=False,
+                status="error",
+                trace_id=current_trace_id,
+            )
+            _finalize_chat_observation(
+                start_perf=start_perf,
+                trace_id=current_trace_id,
+                session_id=request.session_id,
+                outcome="error",
+                metadata=meta,
+            )
+            return ChatResponse(response=fallback_data.answer, metadata=meta)
+
+        # --- PASS 2: OUTBOUND GUARDRAIL VALIDATION ---
+        with start_span("guardrail.output_check") as out_span:
+            structured_data = guardrail.enforce_json_schema(raw_ai_text)
+            out_span.set_attribute("guardrail.valid", structured_data.intent_category != "error")
+
+        structured_data.confidence_score = math_confidence
+
+        if structured_data.intent_category == "error":
+            meta = build_chat_metadata(
+                source="output_guardrail_blocked",
+                intent_category="error",
+                confidence=0.0,
+                reason_codes=["GUARDRAIL_INTERCEPT"],
+                requires_action=False,
+                cache_hit=False,
+                pii_detected=has_pii,
+                pii_types=pii_types,
+                audit_enqueued=False,
+                trace_id=current_trace_id,
+            )
+            _finalize_chat_observation(
+                start_perf=start_perf,
+                trace_id=current_trace_id,
+                session_id=request.session_id,
+                outcome="blocked",
+                metadata=meta,
+            )
+            return ChatResponse(response=structured_data.answer, metadata=meta)
+
+        normalized_category = normalize_intent_category(
+            structured_data.intent_category, fallback=canonical_intent
+        )
+
         # --- STAGE 11: SAVE TO REDIS MEMORY ---
-        await redis_client.rpush(session_key, f"User: {safe_prompt}")
-        await redis_client.rpush(session_key, f"AI: {structured_data.answer}")
-        await redis_client.ltrim(session_key, -10, -1) 
-        await redis_client.expire(session_key, 3600) 
-        
-        # 5. Anti-Poison Cache Save (Protected by REAL math)
-        audit_and_cache_response.delay(
-            prompt=safe_prompt,
-            prompt_embedding=prompt_embedding,
-            response=structured_data.answer,
-            category=structured_data.intent_category,
+        try:
+            await append_session_turn(session_key, safe_prompt, structured_data.answer)
+        except Exception as mem_err:
+            print(f"Redis session memory warning: {mem_err}")
+
+        # 5. Anti-Poison Cache Save with W3C Trace Context propagation
+        # Never cache PII prompts or session-dependent follow-up answers in the global cache.
+        otel_carrier = inject_trace_context()
+        audit_enqueued = False
+        try:
+            audit_and_cache_response.delay(
+                prompt=safe_prompt,
+                prompt_embedding=prompt_embedding,
+                response=structured_data.answer,
+                category=normalized_category,
+                confidence=structured_data.confidence_score,
+                reason_codes=reason_codes,
+                requires_action=structured_data.requires_action,
+                allow_cache=(not has_pii and not bypass_cache_for_followup),
+                trace_id=current_trace_id,
+                _otel_context=otel_carrier,
+            )
+            audit_enqueued = True
+            print("⚡ [API] Response generated. Handed cache auditing to background Celery worker.")
+        except Exception as celery_err:
+            print(f"⚠️ [CELERY] Failed to enqueue audit task (returning response anyway): {celery_err}")
+
+        meta = build_chat_metadata(
+            source=execution_source,
+            intent_category=normalized_category,
             confidence=structured_data.confidence_score,
-            reason_codes=reason_codes
+            reason_codes=reason_codes,
+            requires_action=structured_data.requires_action,
+            cache_hit=False,
+            pii_detected=has_pii,
+            pii_types=pii_types,
+            audit_enqueued=audit_enqueued,
+            trace_id=current_trace_id,
         )
-        print("⚡ [API] Response generated. Handed cache auditing to background Celery worker.")
-        
-        return ChatResponse(
-            response=structured_data.answer,
-            metadata={
-                "source": execution_source,
-                "intent_category": structured_data.intent_category,
-                "confidence": structured_data.confidence_score,
-                "reason_codes": reason_codes,
-                "requires_action": structured_data.requires_action,
-                "cache_hit": False,
-                "trace_id": current_trace_id
-            }
+        _finalize_chat_observation(
+            start_perf=start_perf,
+            trace_id=current_trace_id,
+            session_id=request.session_id,
+            outcome="success",
+            metadata=meta,
         )
-        
+        return ChatResponse(response=structured_data.answer, metadata=meta)
+
     except Exception as e:
         print(f"Gateway Routing Error: {e}")
+        meta = build_chat_metadata(
+            source="fallback",
+            intent_category="error",
+            confidence=0.0,
+            reason_codes=["GATEWAY_ERROR"],
+            requires_action=False,
+            cache_hit=False,
+            pii_detected=has_pii,
+            pii_types=pii_types,
+            audit_enqueued=False,
+            status="error",
+            trace_id=current_trace_id,
+        )
+        _finalize_chat_observation(
+            start_perf=start_perf,
+            trace_id=current_trace_id,
+            session_id=request.session_id,
+            outcome="error",
+            metadata=meta,
+        )
         return ChatResponse(
             response="I am currently experiencing inference difficulties. Please try again shortly.",
-            metadata={
-                "source": "fallback", 
-                "intent_category": "error",
-                "status": "error", 
-                "trace_id": current_trace_id
-            }
+            metadata=meta,
         )

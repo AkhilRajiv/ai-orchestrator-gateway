@@ -28,9 +28,10 @@ print(f"\n👤 User: {user_prompt}")
 print("🧠 AI is thinking (Watch your GPU fans spin up!)...\n")
 
 start_time = time.perf_counter()
-response = engine.generate(system_prompt=system_prompt, user_prompt=user_prompt)
+response_text, transition_scores = engine.generate(system_prompt=system_prompt, user_prompt=user_prompt)
 end_time = time.perf_counter()
 
-print(f"🤖 AI Response: {response}\n")
+print(f"🤖 AI Response: {response_text}\n")
+print(f"📊 Transition scores count: {len(transition_scores)} | dtype: {transition_scores.dtype}\n")
 print(f"⏱️ Time taken: {round(end_time - start_time, 2)} seconds")
 print("✅ Test Complete!")

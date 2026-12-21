@@ -2,12 +2,31 @@ groups:
   - name: orchestrator_alerts
     rules:
       - alert: CriticalDLQSize
-        # Trigger if more than 10 poisoned responses accumulate
         expr: orchestrator_dlq_size > 10
-        for: 1m # It must stay above 10 for a full minute to prevent false alarms
+        for: 1m
         labels:
           severity: critical
           team: ai-backend
         annotations:
-          summary: "🚨 Critical: Dead Letter Queue Overflow"
-          description: "The AI DLQ has exceeded 10 failed responses (Current size: {{ $value }}). The LLM is failing structural or semantic guardrails at a high rate."
+          summary: "Critical: Dead Letter Queue Overflow"
+          description: "The AI DLQ has exceeded 10 failed responses (current size: {{ $value }})."
+
+      - alert: GroqCircuitBreakerOpen
+        expr: orchestrator_circuit_breaker_state == 2
+        for: 30s
+        labels:
+          severity: warning
+          team: ai-backend
+        annotations:
+          summary: "Groq Circuit Breaker OPEN"
+          description: "Cloud fallback breaker is OPEN; all eligible requests are routing to local GPU."
+
+      - alert: HighGPUQueuePressure
+        expr: orchestrator_gpu_queued_requests > 3
+        for: 1m
+        labels:
+          severity: warning
+          team: ai-backend
+        annotations:
+          summary: "High Local GPU Queue Depth"
+          description: "{{ $value }} requests are waiting for the single-flight RTX 4050 lock."

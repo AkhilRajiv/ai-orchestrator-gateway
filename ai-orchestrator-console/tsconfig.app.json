@@ -23,8 +23,7 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
 
-    /* ADD THESE TWO LINES RIGHT HERE: */
-    "baseUrl": ".",
+    /* Path aliases (TS 6 compatible without deprecated baseUrl) */
     "paths": {
       "@/*": ["./src/*"]
     }
