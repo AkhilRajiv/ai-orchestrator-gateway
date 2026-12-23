@@ -1,0 +1,402 @@
+openapi: 3.1.0
+info:
+  title: Universal AI Response Orchestrator Gateway API
+  version: 2.0.0-draft
+  description: >
+    Architecture V2 OpenAPI draft. Primary inference uses OpenAI-compatible
+    /v1/chat/completions (streaming SSE default, opt-in structured JSON).
+    Platform management lives under /api/v1/*. All routes except /health/*
+    and login/invite redemption are fail-closed authenticated.
+servers:
+  - url: http://localhost:8000
+    description: Local development gateway
+
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: aog_session
+    apiKeyBearer:
+      type: http
+      scheme: bearer
+      description: Scoped API key (aog_<env>_<prefix>_<secret>)
+  parameters:
+    CsrfHeader:
+      name: X-CSRF-Token
+      in: header
+      required: false
+      description: Required on state-changing requests authenticated via sessionCookie.
+      schema:
+        type: string
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Prevents duplicate execution on non-streaming retries.
+      schema:
+        type: string
+        maxLength: 128
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, type]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            type: { type: string }
+            trace_id: { type: string }
+    ChatMessage:
+      type: object
+      required: [role, content]
+      properties:
+        role: { type: string, enum: [system, user, assistant, tool] }
+        content: { type: string }
+        name: { type: string }
+    ChatCompletionRequest:
+      type: object
+      required: [messages]
+      properties:
+        model:
+          type: string
+          description: Optional logical model/policy alias or specific provider model ID.
+        messages:
+          type: array
+          minItems: 1
+          items: { $ref: "#/components/schemas/ChatMessage" }
+        stream: { type: boolean, default: false }
+        temperature: { type: number, minimum: 0.0, maximum: 2.0, default: 0.2 }
+        max_tokens: { type: integer, minimum: 1, maximum: 32768 }
+        response_format:
+          type: object
+          description: Opt-in structured JSON mode (type=json_object|json_schema).
+        tools:
+          type: array
+          items: { type: object }
+        conversation_id:
+          type: string
+          format: uuid
+          description: Optional gateway extension to load/persist authoritative history.
+        privacy_mode:
+          type: string
+          enum: [cloud_allowed, no_cache, local_only]
+          description: Optional per-request stricter privacy override (never weakens tenant policy).
+        store: { type: boolean, default: true }
+    Usage:
+      type: object
+      required: [prompt_tokens, completion_tokens, total_tokens]
+      properties:
+        prompt_tokens: { type: integer }
+        completion_tokens: { type: integer }
+        cached_tokens: { type: integer }
+        total_tokens: { type: integer }
+        estimated: { type: boolean }
+        estimated_cost_usd: { type: number, nullable: true }
+    GatewayExtensionMeta:
+      type: object
+      properties:
+        request_id: { type: string }
+        trace_id: { type: string }
+        provider: { type: string }
+        model: { type: string }
+        route_reason: { type: string }
+        cache_hit: { type: boolean }
+        pii_detected: { type: boolean }
+        pii_types:
+          type: array
+          items: { type: string }
+        privacy_mode: { type: string }
+        latency_ms: { type: integer }
+        ttft_ms: { type: integer, nullable: true }
+    ChatCompletionResponse:
+      type: object
+      required: [id, object, created, model, choices, usage]
+      properties:
+        id: { type: string }
+        object: { type: string, const: chat.completion }
+        created: { type: integer }
+        model: { type: string }
+        choices:
+          type: array
+          items:
+            type: object
+            properties:
+              index: { type: integer }
+              message: { $ref: "#/components/schemas/ChatMessage" }
+              finish_reason: { type: string, nullable: true }
+        usage: { $ref: "#/components/schemas/Usage" }
+        x_gateway: { $ref: "#/components/schemas/GatewayExtensionMeta" }
+
+security:
+  - sessionCookie: []
+  - apiKeyBearer: []
+
+paths:
+  /health/live:
+    get:
+      summary: Process liveness probe (no external dependency checks)
+      security: []
+      responses:
+        "200": { description: Process alive }
+
+  /health/ready:
+    get:
+      summary: Non-blocking core readiness (PostgreSQL required; optional Redis/Qdrant reported)
+      security: []
+      responses:
+        "200": { description: Ready }
+        "503": { description: Not ready }
+
+  /v1/models:
+    get:
+      summary: List logical & provider models available to the authenticated tenant
+      responses:
+        "200": { description: OpenAI-compatible model list }
+        "401": { description: Unauthenticated }
+
+  /v1/chat/completions:
+    post:
+      summary: OpenAI-compatible chat completion (streaming SSE default; opt-in structured JSON)
+      parameters:
+        - $ref: "#/components/parameters/CsrfHeader"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChatCompletionRequest" }
+      responses:
+        "200":
+          description: Completion object or text/event-stream SSE chunks ending in data [DONE]
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ChatCompletionResponse" }
+            text/event-stream:
+              schema: { type: string }
+        "400": { description: Invalid request / capability mismatch }
+        "401": { description: Unauthenticated }
+        "403": { description: Missing chat:invoke scope or policy denied }
+        "409": { description: Idempotency key conflict (request in progress) }
+        "422": { description: Policy block (e.g., PII under local_only with no local worker) }
+        "429": { description: Tenant or provider rate limit / quota exceeded }
+        "503": { description: No eligible healthy provider available }
+
+  /api/v1/chat:
+    post:
+      deprecated: true
+      summary: Legacy compatibility wrapper mapping to structured JSON completion
+      responses:
+        "200": { description: Legacy ChatResponse schema }
+
+  /api/v1/auth/accept-invite:
+    post:
+      summary: Redeem single-use invite token and create personal workspace
+      security: []
+      responses:
+        "201": { description: User + personal workspace created and session cookie issued }
+        "400": { description: Invalid or expired invite token }
+
+  /api/v1/auth/login:
+    post:
+      summary: Authenticate with email + password (issues HttpOnly session cookie + CSRF token)
+      security: []
+      responses:
+        "200": { description: Authenticated }
+        "401": { description: Invalid credentials }
+        "429": { description: Login rate limit exceeded }
+
+  /api/v1/auth/logout:
+    post:
+      summary: Revoke current server-side session
+      parameters: [{ $ref: "#/components/parameters/CsrfHeader" }]
+      responses:
+        "204": { description: Logged out }
+
+  /api/v1/auth/me:
+    get:
+      summary: Return current user, active tenant, role, and capabilities summary
+      responses:
+        "200": { description: Current principal metadata }
+
+  /api/v1/keys:
+    get:
+      summary: List API keys owned by active tenant (prefixes only, never plaintext)
+      responses:
+        "200": { description: API key list }
+    post:
+      summary: Create scoped API key (returns plaintext key ONCE)
+      parameters: [{ $ref: "#/components/parameters/CsrfHeader" }]
+      responses:
+        "201": { description: Key metadata + one-time secret }
+
+  /api/v1/keys/{key_id}:
+    delete:
+      summary: Revoke API key
+      parameters:
+        - name: key_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/CsrfHeader"
+      responses:
+        "200": { description: Revoked }
+        "404": { description: Not found in tenant scope }
+
+  /api/v1/conversations:
+    get:
+      summary: List paginated conversations owned by authenticated user in active tenant
+      responses:
+        "200": { description: Paginated conversations }
+    post:
+      summary: Create conversation
+      parameters: [{ $ref: "#/components/parameters/CsrfHeader" }]
+      responses:
+        "201": { description: Created conversation }
+
+  /api/v1/conversations/{conversation_id}:
+    get:
+      summary: Fetch conversation and ordered messages
+      parameters:
+        - name: conversation_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Conversation with messages }
+        "404": { description: Not found }
+    patch:
+      summary: Rename or archive conversation
+      parameters:
+        - name: conversation_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/CsrfHeader"
+      responses:
+        "200": { description: Updated }
+    delete:
+      summary: Soft-delete conversation and enqueue purge of Redis/Qdrant/message rows
+      parameters:
+        - name: conversation_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/CsrfHeader"
+      responses:
+        "202": { description: Deletion scheduled }
+
+  /api/v1/conversations/{conversation_id}/export:
+    get:
+      summary: Export conversation history (JSON or Markdown)
+      parameters:
+        - name: conversation_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: format
+          in: query
+          schema: { type: string, enum: [json, markdown], default: json }
+      responses:
+        "200": { description: Exported conversation }
+
+  /api/v1/usage/summary:
+    get:
+      summary: Aggregated requests, tokens, latency, errors, and estimated cost for active tenant
+      responses:
+        "200": { description: Tenant usage summary }
+
+  /api/v1/preferences:
+    get:
+      summary: Get tenant default model, privacy mode, and routing preferences
+      responses:
+        "200": { description: Preferences }
+    patch:
+      summary: Update tenant preferences within allowed admin bounds
+      parameters: [{ $ref: "#/components/parameters/CsrfHeader" }]
+      responses:
+        "200": { description: Updated preferences }
+
+  /api/v1/admin/overview:
+    get:
+      summary: Platform health, queue depths, discovered provider capabilities (admin only)
+      responses:
+        "200": { description: Admin overview }
+        "403": { description: Forbidden }
+
+  /api/v1/admin/invites:
+    post:
+      summary: Generate single-use invite token (admin only, audited)
+      parameters: [{ $ref: "#/components/parameters/CsrfHeader" }]
+      responses:
+        "201": { description: One-time invite token }
+
+  /api/v1/admin/providers:
+    get:
+      summary: List configured providers, privacy tiers, health, and discovered models (admin only)
+      responses:
+        "200": { description: Provider list }
+    post:
+      summary: Register or update deployment provider metadata (secret refs only, audited)
+      parameters: [{ $ref: "#/components/parameters/CsrfHeader" }]
+      responses:
+        "200": { description: Saved provider config }
+
+  /api/v1/admin/policies:
+    get:
+      summary: List platform/tenant routing policies (admin only)
+      responses:
+        "200": { description: Policy list }
+    put:
+      summary: Update routing policy (admin only, audited)
+      parameters: [{ $ref: "#/components/parameters/CsrfHeader" }]
+      responses:
+        "200": { description: Updated policy }
+
+  /api/v1/admin/dlq:
+    get:
+      summary: Paginated PII-safe DLQ records from PostgreSQL (admin only)
+      responses:
+        "200": { description: DLQ list }
+
+  /api/v1/admin/dlq/{task_id}/retry:
+    post:
+      summary: Idempotent retry of eligible non-PII DLQ task (admin only, audited)
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: "#/components/parameters/CsrfHeader"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "202": { description: Retry enqueued }
+        "409": { description: Retry already in progress or max retries reached }
+        "422": { description: Non-retryable or PII-flagged record }
+
+  /api/v1/admin/dlq/{task_id}:
+    delete:
+      summary: Acknowledge/discard DLQ record (admin only, audited)
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: "#/components/parameters/CsrfHeader"
+      responses:
+        "200": { description: Discarded }
+
+  /api/v1/admin/audit-events:
+    get:
+      summary: Query non-PII security and administrative audit events (admin only)
+      responses:
+        "200": { description: Paginated audit events }
+
+  /api/v1/admin/observability/summary:
+    get:
+      summary: Live operational metrics snapshot (admin only)
+      responses:
+        "200": { description: Observability summary }

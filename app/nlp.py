@@ -176,9 +176,78 @@ def _l2_normalize(vectors: np.ndarray) -> np.ndarray:
     return arr / norms
 
 
-# --- 4. Multi-Prototype Semantic Intent Classifier ---
+# --- 4. Multi-Prototype Semantic & Rule-Based Intent Classifiers ---
+
+_RULE_KEYWORDS = {
+    "financial_policy": (
+        "refund", "charge", "charged", "billing", "invoice", "receipt",
+        "cancel", "cancellation", "subscription", "payment", "dispute",
+        "policy", "renewal", "terms", "money back", "credit card",
+    ),
+    "technical_support": (
+        "error", "exception", "bug", "crash", "docker", "redis", "postgres",
+        "database", "fastapi", "flask", "django", "react", "typescript",
+        "eslint", "cors", "api", "cuda", "gpu", "pytorch", "timeout", "500",
+        "keyerror", "build", "debug", "git", "python", "node", "sql",
+    ),
+}
+
+
+class RuleBasedIntentClassifier:
+    """Zero-ML fallback classifier used when EMBEDDING_MODE=disabled."""
+
+    mode = "disabled"
+
+    def classify_with_embedding(self, prompt: str) -> Tuple[dict, list[float] | None]:
+        text = (prompt or "").lower()
+        scores: dict[str, float] = {
+            "financial_policy": 0.0,
+            "technical_support": 0.0,
+            "general_chat": 0.35,
+        }
+        for category, words in _RULE_KEYWORDS.items():
+            hits = sum(1 for w in words if w in text)
+            if hits > 0:
+                scores[category] = min(0.9, 0.45 + 0.1 * hits)
+
+        ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+        best_category, best_score = ranked[0]
+        second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+        margin = max(0.0, best_score - second_score)
+        followup = is_followup_prompt(prompt)
+        underspecified = _is_underspecified_prompt(prompt)
+        is_ambiguous = bool(underspecified or (margin < 0.05 and best_score < 0.5))
+
+        if underspecified:
+            best_category = "general_chat"
+            confidence = 0.25
+        else:
+            confidence = best_score
+
+        risk = "HIGH" if best_category == "financial_policy" else "LOW"
+        return (
+            {
+                "category": best_category,
+                "risk_level": risk,
+                "confidence": round(confidence, 4),
+                "raw_similarity": round(best_score, 4),
+                "margin": round(margin, 4),
+                "is_ambiguous": is_ambiguous,
+                "is_followup": followup,
+                "scores": {k: round(v, 4) for k, v in scores.items()},
+                "classifier_mode": "rule_based_fallback",
+            },
+            None,
+        )
+
+    def classify(self, prompt: str) -> dict:
+        result, _ = self.classify_with_embedding(prompt)
+        return result
+
 
 class IntentClassifier:
+    mode = "local_minilm"
+
     def __init__(self):
         from sentence_transformers import SentenceTransformer
 
@@ -296,5 +365,49 @@ class IntentClassifier:
         return result
 
 
-# Initialize the model as a singleton so it only loads into memory once on startup
-classifier = IntentClassifier()
+# Lazy singleton management — importing app.nlp performs ZERO model downloads or ML imports.
+_classifier_instance = None
+_classifier_mode: str | None = None
+
+
+def get_classifier(mode: str | None = None):
+    """Returns the active classifier, instantiating lazily according to EMBEDDING_MODE."""
+    global _classifier_instance, _classifier_mode
+    if mode is None:
+        from app.config import settings
+
+        resolved_mode = settings.EMBEDDING_MODE
+    else:
+        resolved_mode = mode.strip().lower()
+
+    if _classifier_instance is not None and _classifier_mode == resolved_mode:
+        return _classifier_instance
+
+    if resolved_mode == "local_minilm":
+        try:
+            _classifier_instance = IntentClassifier()
+            _classifier_mode = "local_minilm"
+            return _classifier_instance
+        except Exception as exc:
+            print(f"⚠️ [NLP] local_minilm unavailable ({exc}); falling back to rule-based classifier.")
+
+    _classifier_instance = RuleBasedIntentClassifier()
+    _classifier_mode = resolved_mode
+    return _classifier_instance
+
+
+def reset_classifier() -> None:
+    """Clears the cached classifier singleton (used by tests and reconfiguration)."""
+    global _classifier_instance, _classifier_mode
+    _classifier_instance = None
+    _classifier_mode = None
+
+
+class _LazyClassifierProxy:
+    """Backward-compatible proxy for `from app.nlp import classifier` without import-time loading."""
+
+    def __getattr__(self, name: str):
+        return getattr(get_classifier(), name)
+
+
+classifier = _LazyClassifierProxy()

@@ -74,5 +74,31 @@ class SemanticCache:
         )
 
 
-# Initialize it as a singleton
-vector_cache = SemanticCache()
+# Lazy singleton management — importing app.cache performs ZERO Qdrant network connections.
+_vector_cache_instance: SemanticCache | None = None
+
+
+def get_vector_cache(url: str | None = None) -> SemanticCache:
+    global _vector_cache_instance
+    if _vector_cache_instance is None:
+        _vector_cache_instance = SemanticCache(url=url)
+    return _vector_cache_instance
+
+
+def reset_vector_cache() -> None:
+    global _vector_cache_instance
+    _vector_cache_instance = None
+
+
+class _LazyVectorCacheProxy:
+    """Backward-compatible proxy for `from app.cache import vector_cache` without import-time I/O."""
+
+    @property
+    def is_initialized(self) -> bool:
+        return _vector_cache_instance is not None
+
+    def __getattr__(self, name: str):
+        return getattr(get_vector_cache(), name)
+
+
+vector_cache = _LazyVectorCacheProxy()

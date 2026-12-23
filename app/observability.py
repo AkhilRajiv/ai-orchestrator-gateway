@@ -97,6 +97,12 @@ def _check_qdrant() -> Dict[str, Any]:
     vc = _deps["vector_cache"]
     if vc is None:
         return {"status": "unconfigured", "url": settings.QDRANT_URL}
+    if settings.EMBEDDING_MODE == "disabled" and not getattr(vc, "is_initialized", True):
+        return {
+            "status": "disabled",
+            "url": settings.QDRANT_URL,
+            "detail": "EMBEDDING_MODE=disabled; semantic cache inactive.",
+        }
     try:
         vc.client.get_collections()
         return {"status": "connected", "url": settings.QDRANT_URL}
@@ -141,7 +147,7 @@ async def _build_health_report() -> Dict[str, Any]:
 
     core_healthy = (
         redis_info["redis_status"] == "connected"
-        and qdrant_info["status"] == "connected"
+        and qdrant_info["status"] in ("connected", "disabled")
     )
     overall_status = (
         "degraded"
@@ -160,9 +166,9 @@ async def _build_health_report() -> Dict[str, Any]:
             },
             "qdrant": qdrant_info,
             "local_inference": {
-                "status": "ready" if local_llm is not None else "unavailable",
-                "device": getattr(local_llm, "device", "unknown"),
-                "model_id": getattr(local_llm, "model_id", "unknown"),
+                "status": "ready" if local_llm is not None else "disabled",
+                "device": getattr(local_llm, "device", "none") if local_llm is not None else "none",
+                "model_id": getattr(local_llm, "model_id", "none") if local_llm is not None else "none",
                 "busy": bool(gpu_sem.locked()) if gpu_sem is not None else False,
             },
             "groq_cloud": {

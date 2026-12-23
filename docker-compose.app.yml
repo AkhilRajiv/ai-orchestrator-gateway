@@ -1,9 +1,19 @@
-# Overlay Compose file adding containerized FastAPI, Celery worker, and React frontend.
-# Usage (NOT run automatically in Phase 5 to avoid pulling base images or recreating live containers):
-#   docker compose -f docker-compose.yml -f docker-compose.app.yml up -d --build
+# Application Overlay Compose File (Architecture V2 — Phase 1.3 CPU-Only Default)
 #
-# NOTE: On Windows RTX 4050 hybrid setups, running FastAPI/Celery natively on D:\projects\ai-orchestrator\venv
-# against containerized Redis/Qdrant/Prometheus/Grafana/Alertmanager avoids CUDA container image bloat.
+# Deployment profiles:
+#   CPU-only (default, zero GPU/PyTorch/model downloads):
+#     docker compose -f docker-compose.yml -f docker-compose.app.yml up -d --build
+#
+#   CPU-only + PostgreSQL:
+#     docker compose -f docker-compose.yml -f docker-compose.app.yml --profile postgres up -d --build
+#
+#   Optional local GPU worker (Phase 3+ / ADR-006):
+#     Run Ollama/vLLM or the standalone local Qwen HTTP worker separately on a GPU host,
+#     and register its endpoint via ProviderRegistry. Core gateway services remain CPU-only.
+#
+# NOTE: On Windows RTX 4050 hybrid dev setups, running FastAPI/Celery natively using
+# D:\projects\ai-orchestrator\venv against containerized Redis/Qdrant/Prometheus/Grafana/Alertmanager
+# avoids CUDA container bloat.
 
 services:
   backend:
@@ -14,6 +24,12 @@ services:
     ports:
       - "8000:8000"
     environment:
+      - APP_ENV=${APP_ENV:-development}
+      - ALLOW_LEGACY_UNAUTH_CHAT=${ALLOW_LEGACY_UNAUTH_CHAT:-true}
+      - EMBEDDING_MODE=${EMBEDDING_MODE:-disabled}
+      - LOCAL_INFERENCE_ENABLED=${LOCAL_INFERENCE_ENABLED:-false}
+      - METRICS_REQUIRE_AUTH=${METRICS_REQUIRE_AUTH:-false}
+      - METRICS_AUTH_TOKEN=${METRICS_AUTH_TOKEN:-}
       - REDIS_URL=redis://redis:6379/0
       - QDRANT_URL=http://qdrant:6333
       - PROMETHEUS_URL=http://prometheus:9090
@@ -22,15 +38,18 @@ services:
       - GROQ_TIMEOUT_SECONDS=${GROQ_TIMEOUT_SECONDS:-15.0}
       - ADMIN_API_KEY=${ADMIN_API_KEY:-}
       - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-http://localhost:5173,http://localhost:8080}
-      - HF_HOME=/models/hf_cache
-      - TORCH_HOME=/models/hf_cache/torch
       - OTEL_ENABLED=${OTEL_ENABLED:-true}
       - OTEL_EXPORTER=${OTEL_EXPORTER:-none}
       - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       - POSTGRES_ENABLED=${POSTGRES_ENABLED:-false}
       - DATABASE_URL=${DATABASE_URL:-}
-    volumes:
-      - ./hf_cache:/models/hf_cache
+      - AUDIT_RETENTION_DAYS=${AUDIT_RETENTION_DAYS:-90}
+      - DLQ_RETENTION_DAYS=${DLQ_RETENTION_DAYS:-90}
+      - USAGE_RETENTION_DAYS=${USAGE_RETENTION_DAYS:-365}
+    # CPU-only baseline intentionally mounts NO host model cache (./hf_cache).
+    # For optional local_minilm inside Linux containers, uncomment:
+    # volumes:
+    #   - ./hf_cache:/models/hf_cache
     depends_on:
       redis:
         condition: service_healthy
@@ -45,22 +64,28 @@ services:
     container_name: orchestrator_celery
     command: ["celery", "-A", "app.tasks", "worker", "--loglevel=info", "--concurrency=2"]
     environment:
+      - APP_ENV=${APP_ENV:-development}
+      - EMBEDDING_MODE=${EMBEDDING_MODE:-disabled}
+      - LOCAL_INFERENCE_ENABLED=false
       - REDIS_URL=redis://redis:6379/0
       - QDRANT_URL=http://qdrant:6333
-      - HF_HOME=/models/hf_cache
-      - TORCH_HOME=/models/hf_cache/torch
       - OTEL_ENABLED=${OTEL_ENABLED:-true}
       - OTEL_EXPORTER=${OTEL_EXPORTER:-none}
       - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       - POSTGRES_ENABLED=${POSTGRES_ENABLED:-false}
       - DATABASE_URL=${DATABASE_URL:-}
-    volumes:
-      - ./hf_cache:/models/hf_cache
     depends_on:
       redis:
         condition: service_healthy
       qdrant:
         condition: service_healthy
+    # Override inherited HTTP /health/live check from Dockerfile.backend (Celery serves no HTTP port)
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import pathlib; assert b'celery' in pathlib.Path('/proc/1/cmdline').read_bytes()\""]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     restart: unless-stopped
 
   frontend:

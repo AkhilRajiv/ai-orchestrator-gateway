@@ -1,0 +1,14 @@
+# Optional Local ML & Embedding Dependencies (Architecture V2 — Phase 1.3)
+# Install ONLY on hosts/workers running:
+#   - EMBEDDING_MODE=local_minilm (all-MiniLM-L6-v2 CPU embeddings), OR
+#   - LOCAL_INFERENCE_ENABLED=true (optional Qwen2.5-1.5B-Instruct worker).
+#
+# NOT installed in the default CPU-only gateway image (Dockerfile.backend).
+# On CUDA hosts (e.g., Windows RTX 4050), install PyTorch from the matching CUDA wheel index:
+#   pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cu121
+# Keep HF_HOME / TORCH_HOME pointed to D:\projects\ai-orchestrator\hf_cache on Windows dev machines.
+
+torch==2.5.1
+transformers==5.9.0
+accelerate==1.13.0
+sentence-transformers==5.5.1

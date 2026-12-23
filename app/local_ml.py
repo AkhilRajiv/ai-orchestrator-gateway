@@ -1,13 +1,13 @@
+from __future__ import annotations
+
 import os
 import threading
-from dotenv import load_dotenv
-import torch
-import numpy as np
 from typing import Tuple
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from dotenv import load_dotenv
+import numpy as np
 from app.config import settings
 
-# 1. Load .env and enforce D: drive cache defaults if unset
+# 1. Load .env and enforce D: drive cache defaults if unset (no heavy ML imports at module load)
 load_dotenv()
 os.environ.setdefault("HF_HOME", settings.HF_HOME_DEFAULT)
 os.environ.setdefault("TORCH_HOME", settings.TORCH_HOME_DEFAULT)
@@ -15,6 +15,9 @@ os.environ.setdefault("TORCH_HOME", settings.TORCH_HOME_DEFAULT)
 
 class LocalInferenceEngine:
     def __init__(self):
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
         # Preserve the configured 1.5B local model
         self.model_id = "Qwen/Qwen2.5-1.5B-Instruct"
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -60,6 +63,8 @@ class LocalInferenceEngine:
 
     def _extract_transition_scores(self, sequences: torch.Tensor, scores: tuple) -> np.ndarray:
         """Safely converts transition scores (including BF16 tensors) to float32 NumPy."""
+        import torch
+
         if not scores:
             return np.array([], dtype=np.float32)
         transition_scores = self.model.compute_transition_scores(
@@ -111,6 +116,8 @@ class LocalInferenceEngine:
         """
         Thread-safe single-flight generation returning (raw_ai_text, transition_scores_np, was_truncated).
         """
+        import torch
+
         effective_max_tokens = int(max_new_tokens or settings.LOCAL_MAX_NEW_TOKENS)
         messages = self.build_messages(
             system_prompt=system_prompt,

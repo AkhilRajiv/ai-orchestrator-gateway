@@ -145,10 +145,13 @@ def _load_main_isolated():
     # Import submodules BEFORE patch.dict(sys.modules, ...) so they are not evicted on exit
     import app.observability  # noqa: F401
     import app.dlq  # noqa: F401
+    from app.config import settings
 
     sys.modules.pop("app.main", None)
     sys.modules.pop("app.nlp", None)
     with (
+        patch.object(settings, "LOCAL_INFERENCE_ENABLED", True),
+        patch.object(settings, "EMBEDDING_MODE", "local_minilm"),
         patch("redis.asyncio.from_url", return_value=fake_redis),
         patch.dict(
             sys.modules,
@@ -161,6 +164,7 @@ def _load_main_isolated():
         ),
     ):
         main_mod = importlib.import_module("app.main")
+        importlib.import_module("app.nlp").get_classifier("local_minilm")
 
     return main_mod, fake_redis, fake_cache, fake_delay
 

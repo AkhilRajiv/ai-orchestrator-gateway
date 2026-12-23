@@ -1,8 +1,30 @@
-# Shared backend & Celery worker image (not built during Phase 5 to avoid pulling images onto C:)
+# Multi-stage CPU-only production image for FastAPI Gateway & Celery Worker (Architecture V2).
+# Contains ZERO CUDA, GPU, PyTorch, Transformers, Sentence-Transformers, or model downloads.
+# Local GPU / MiniLM inference runs separately (optional worker or dev-local venv).
+
+FROM python:3.12-slim AS builder
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+WORKDIR /build
+
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+COPY requirements-core.txt .
+RUN pip install --no-cache-dir -r requirements-core.txt
+
 FROM python:3.12-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH" \
+    APP_ENV=production \
+    EMBEDDING_MODE=disabled \
+    LOCAL_INFERENCE_ENABLED=false \
+    ALLOW_LEGACY_UNAUTH_CHAT=false \
+    METRICS_REQUIRE_AUTH=false \
     HF_HOME=/models/hf_cache \
     TORCH_HOME=/models/hf_cache/torch
 
@@ -11,18 +33,18 @@ WORKDIR /app
 # Create non-root runtime user
 RUN useradd --create-home --shell /bin/bash appuser
 
-COPY requirements.txt .
-# Note: install CUDA-enabled PyTorch wheel matching host GPU if running GPU inference in container.
-RUN pip install --no-cache-dir -r requirements.txt
-
+COPY --from=builder /opt/venv /opt/venv
 COPY app/ ./app/
+COPY alembic/ ./alembic/
+COPY alembic.ini ./alembic.ini
 
 RUN chown -R appuser:appuser /app
 USER appuser
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=20s --timeout=5s --retries=3 --start-period=60s \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+# Liveness check is independent of Redis/Qdrant/PostgreSQL availability
+HEALTHCHECK --interval=20s --timeout=5s --retries=3 --start-period=20s \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=3)"
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

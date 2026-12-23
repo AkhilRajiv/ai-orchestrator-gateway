@@ -1,6 +1,19 @@
+# Core Infrastructure Compose Baseline (Architecture V2 — Phase 1.4)
+#
+# IMPORTANT: Image tags default to explicit patch-version tags verified against Docker Hub
+# (no floating :latest or minor-only tags). Docker Desktop was stopped during Phase 1.3–1.4,
+# so exact locally cached tags/digests could NOT be inspected live.
+# Before running `docker compose up` against EXISTING data volumes (especially grafana_data
+# and orchestrator_redis), inspect `docker images` and override *_IMAGE_TAG in your local
+# environment to match cached versions so existing containers/data are not replaced unexpectedly.
+#
+# Profiles:
+#   Default (infra): docker compose up -d
+#   With Postgres:   docker compose --profile postgres up -d
+
 services:
   qdrant:
-    image: qdrant/qdrant:latest
+    image: qdrant/qdrant:${QDRANT_IMAGE_TAG:-v1.15.4}
     container_name: orchestrator_cache
     ports:
       - "6333:6333"
@@ -14,7 +27,7 @@ services:
     restart: unless-stopped
 
   redis:
-    image: redis:latest
+    image: redis:${REDIS_IMAGE_TAG:-7.4.0-alpine3.20}
     container_name: orchestrator_redis
     ports:
       - "6379:6379"
@@ -29,7 +42,7 @@ services:
     restart: unless-stopped
 
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:${PROMETHEUS_IMAGE_TAG:-v3.14.0}
     container_name: orchestrator_metrics
     ports:
       - "9090:9090"
@@ -51,7 +64,7 @@ services:
     restart: unless-stopped
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:${GRAFANA_IMAGE_TAG:-13.4.0}
     container_name: orchestrator_dashboard
     ports:
       - "3000:3000"
@@ -72,7 +85,7 @@ services:
     restart: unless-stopped
 
   alertmanager:
-    image: prom/alertmanager:latest
+    image: prom/alertmanager:${ALERTMANAGER_IMAGE_TAG:-v0.28.0}
     container_name: orchestrator_alertmanager
     ports:
       - "9093:9093"
@@ -85,9 +98,9 @@ services:
       retries: 5
     restart: unless-stopped
 
-  # Optional durable audit log database (enable with: docker compose --profile postgres up -d)
+  # Optional durable V2 / audit database (enable with: docker compose --profile postgres up -d)
   postgres:
-    image: postgres:16-alpine
+    image: postgres:${POSTGRES_IMAGE_TAG:-16.8-alpine}
     container_name: orchestrator_postgres
     profiles: ["postgres"]
     ports:

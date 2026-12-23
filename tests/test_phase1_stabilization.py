@@ -9,8 +9,15 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
-import torch
 from fastapi.testclient import TestClient
+
+try:
+    import torch
+
+    _HAS_TORCH = True
+except ImportError:
+    torch = None  # type: ignore[assignment]
+    _HAS_TORCH = False
 
 
 class _FakeAsyncRedis:
@@ -287,6 +294,7 @@ class TestGuardrail(unittest.TestCase):
         self.assertEqual(res.intent_category, "error")
 
 
+@unittest.skipUnless(_HAS_TORCH, "torch is optional (requirements-local-ml.txt)")
 class TestLocalMlHelpers(unittest.TestCase):
     def _make_bare_engine(self):
         from app.local_ml import LocalInferenceEngine
@@ -555,8 +563,14 @@ class TestMainPipelineMiddlewareAndReadiness(unittest.TestCase):
         fake_task_obj.delay = cls.fake_audit_delay
         fake_tasks_mod.audit_and_cache_response = fake_task_obj
 
+        from app.config import settings
+
         sys.modules.pop("app.main", None)
         sys.modules.pop("app.nlp", None)
+        cls._orig_local_enabled = settings.LOCAL_INFERENCE_ENABLED
+        cls._orig_emb_mode = settings.EMBEDDING_MODE
+        settings.LOCAL_INFERENCE_ENABLED = True
+        settings.EMBEDDING_MODE = "local_minilm"
         with (
             patch("redis.asyncio.from_url", return_value=cls.fake_redis),
             patch.dict(
@@ -570,8 +584,18 @@ class TestMainPipelineMiddlewareAndReadiness(unittest.TestCase):
             ),
         ):
             cls.main = importlib.import_module("app.main")
+            importlib.import_module("app.nlp").get_classifier("local_minilm")
 
         cls.client = TestClient(cls.main.app)
+
+    @classmethod
+    def tearDownClass(cls):
+        from app.config import settings
+        from app.nlp import reset_classifier
+
+        settings.LOCAL_INFERENCE_ENABLED = cls._orig_local_enabled
+        settings.EMBEDDING_MODE = cls._orig_emb_mode
+        reset_classifier()
 
     def setUp(self):
         self.fake_redis.kv.clear()

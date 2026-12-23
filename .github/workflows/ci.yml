@@ -1,0 +1,242 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (CPU-only Python 3.12)
+    runs-on: ubuntu-latest
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      APP_ENV: test
+      GROQ_API_KEY: ""
+      EMBEDDING_MODE: disabled
+      LOCAL_INFERENCE_ENABLED: "false"
+      POSTGRES_ENABLED: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-core.txt
+
+      - name: Install CPU-only core dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-core.txt
+
+      - name: Verify no GPU/ML packages are installed
+        run: |
+          python -c "
+          import importlib.metadata as m
+          forbidden = ('torch', 'torchvision', 'torchaudio', 'transformers', 'sentence-transformers', 'accelerate', 'triton')
+          found = []
+          for pkg in forbidden:
+              try:
+                  found.append(f'{pkg}=={m.version(pkg)}')
+              except m.PackageNotFoundError:
+                  pass
+          assert not found, f'Unexpected ML/GPU packages in CPU-only env: {found}'
+          print('CPU-only dependency check PASSED')
+          "
+
+      - name: Python AST syntax check
+        run: |
+          python -c "
+          import ast, glob
+          files = sorted(set(
+              glob.glob('*.py')
+              + glob.glob('app/*.py')
+              + glob.glob('app/db/*.py')
+              + glob.glob('alembic/*.py')
+              + glob.glob('alembic/versions/*.py')
+              + glob.glob('tests/*.py')
+          ))
+          for f in files:
+              ast.parse(open(f, encoding='utf-8').read(), filename=f)
+          print(f'AST OK: {len(files)} files')
+          "
+
+      - name: Run backend unit test suite
+        run: python -m unittest discover -s tests -v
+
+  postgres-migrations:
+    name: PostgreSQL Alembic Migrations
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16.8-alpine
+        env:
+          POSTGRES_DB: orchestrator_ci
+          POSTGRES_USER: ci_user
+          POSTGRES_PASSWORD: ci_ephemeral_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci_user -d orchestrator_ci"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      APP_ENV: test
+      POSTGRES_ENABLED: "true"
+      DATABASE_URL: postgresql+psycopg://ci_user:ci_ephemeral_password@127.0.0.1:5432/orchestrator_ci
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-core.txt
+
+      - name: Install core dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-core.txt
+
+      - name: Verify upgrade -> downgrade -> upgrade and legacy table coexistence
+        run: |
+          # Seed sentinel legacy tables to prove Alembic never alters or drops them
+          python - <<'EOF'
+          import psycopg
+          with psycopg.connect(
+              "postgresql://ci_user:ci_ephemeral_password@127.0.0.1:5432/orchestrator_ci",
+              autocommit=True,
+          ) as conn:
+              conn.execute("CREATE TABLE request_audit_logs (id serial primary key, note text)")
+              conn.execute("INSERT INTO request_audit_logs (note) VALUES ('legacy_sentinel')")
+              conn.execute("CREATE TABLE dlq_audit_events (id serial primary key, note text)")
+              conn.execute("INSERT INTO dlq_audit_events (note) VALUES ('legacy_dlq_sentinel')")
+          EOF
+          alembic upgrade head
+          alembic downgrade base
+          alembic upgrade head
+          python - <<'EOF'
+          import psycopg
+          expected_v2 = {
+              "users", "tenants", "tenant_memberships", "invite_tokens", "sessions",
+              "api_keys", "provider_configs", "routing_policies", "user_preferences",
+              "conversations", "messages", "usage_records", "idempotency_keys",
+              "dlq_events", "audit_events",
+          }
+          with psycopg.connect(
+              "postgresql://ci_user:ci_ephemeral_password@127.0.0.1:5432/orchestrator_ci"
+          ) as conn:
+              rows = conn.execute(
+                  "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
+              ).fetchall()
+              tables = {r[0] for r in rows}
+              missing = expected_v2 - tables
+              assert not missing, f"Missing V2 tables: {missing}"
+              assert "request_audit_logs" in tables and "dlq_audit_events" in tables
+              assert conn.execute("SELECT note FROM request_audit_logs").fetchone()[0] == "legacy_sentinel"
+              assert conn.execute("SELECT note FROM dlq_audit_events").fetchone()[0] == "legacy_dlq_sentinel"
+          print("Alembic up/down/up + legacy coexistence PASSED")
+          EOF
+
+      - name: Verify async PostgreSQL health check against live container
+        run: |
+          python -c "
+          import asyncio
+          from app.db.session import check_postgres_health, dispose_db_engine
+          async def main():
+              res = await check_postgres_health(enabled=True)
+              assert res['status'] == 'connected', f'Unexpected health: {res}'
+              await dispose_db_engine()
+              print('Async Postgres health check PASSED')
+          asyncio.run(main())
+          "
+
+  frontend:
+    name: Frontend (TypeScript, ESLint, Build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ai-orchestrator-console
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ai-orchestrator-console/package-lock.json
+
+      - name: Install dependencies cleanly from lockfile
+        run: npm ci
+
+      - name: TypeScript type-check
+        run: npx tsc -b
+
+      - name: ESLint check
+        run: npm run lint
+
+      - name: Production Vite build
+        run: npm run build
+
+  docker:
+    name: Docker (Compose Config & CPU-Only Image Smoke Test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Compose configurations
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.app.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.app.yml --profile postgres config --quiet
+
+      - name: Build CPU-only backend image
+        run: docker build -f Dockerfile.backend -t ai-orchestrator-gateway:ci-cpu .
+
+      - name: Verify image excludes ML/GPU packages and passes /health/live
+        run: |
+          docker run --rm ai-orchestrator-gateway:ci-cpu python -c "
+          import importlib.metadata as m
+          forbidden = {'torch', 'torchvision', 'torchaudio', 'transformers', 'sentence-transformers', 'accelerate', 'triton'}
+          installed = {d.metadata['Name'].lower() for d in m.distributions()}
+          leaks = sorted(forbidden & installed)
+          assert not leaks, f'ML/GPU packages leaked into CPU image: {leaks}'
+          print('Docker CPU-only package check PASSED')
+          "
+          docker run -d --name aog_ci_smoke \
+            -e APP_ENV=test \
+            -e ALLOW_LEGACY_UNAUTH_CHAT=false \
+            -e EMBEDDING_MODE=disabled \
+            -e LOCAL_INFERENCE_ENABLED=false \
+            -e POSTGRES_ENABLED=false \
+            -p 127.0.0.1:8000:8000 \
+            ai-orchestrator-gateway:ci-cpu
+          for i in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:8000/health/live | python3 -c "import json,sys; d=json.load(sys.stdin); assert d.get('status')=='alive'"; then
+              echo "Smoke test /health/live PASSED"
+              docker rm -f aog_ci_smoke
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs aog_ci_smoke
+          docker rm -f aog_ci_smoke
+          exit 1

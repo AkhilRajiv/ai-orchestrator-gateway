@@ -10,6 +10,7 @@ os.environ.setdefault("TORCH_HOME", r"D:\projects\ai-orchestrator\hf_cache\torch
 print(f"🔒 Gateway Storage Lock: Routing all AI models to: {os.environ.get('HF_HOME')}")
 
 import asyncio
+import hmac
 import time
 from typing import List, Optional
 from uuid import uuid4
@@ -22,9 +23,9 @@ import redis.asyncio as redis
 from app.cache import vector_cache
 from app.config import settings
 from app.database import audit_store
+from app.db.session import check_postgres_health, dispose_db_engine
 from app.dlq import configure_dlq_dependencies, router as dlq_router
 from app.guardrail import guardrail, input_guardrail
-from app.local_ml import LocalInferenceEngine
 from app.metrics import (
     CACHE_EVENTS_COUNTER,
     DLQ_SIZE_GAUGE,
@@ -51,6 +52,8 @@ configure_tracing()
 
 RATE_LIMIT_EXEMPT_PATHS = frozenset({
     "/health",
+    "/health/live",
+    "/health/ready",
     "/ready",
     "/metrics",
     "/docs",
@@ -60,9 +63,13 @@ RATE_LIMIT_EXEMPT_PATHS = frozenset({
 
 redis_client = redis.from_url(settings.REDIS_URL, decode_responses=True)
 
-# --- 1. BOOT THE BRAIN ---
-print("\n⏳ Gateway Starting: Loading AI Model into RTX 4050 VRAM...")
-local_llm = LocalInferenceEngine()
+# --- 1. BOOT OPTIONAL LOCAL INFERENCE (disabled by default for CPU-only/cloud gateway) ---
+local_llm = None
+if settings.LOCAL_INFERENCE_ENABLED:
+    from app.local_ml import LocalInferenceEngine
+
+    print("\n⏳ Gateway Starting: Loading AI Model into local inference device...")
+    local_llm = LocalInferenceEngine()
 model_router = HybridRouter(local_llm, redis_client)
 
 # --- 2. VRAM CONCURRENCY LOCK (single-flight default = 1 for RTX 4050) ---
@@ -118,6 +125,10 @@ async def lifespan(_app: FastAPI):
             pass
         try:
             await redis_client.aclose()
+        except Exception:
+            pass
+        try:
+            await dispose_db_engine()
         except Exception:
             pass
 
@@ -323,6 +334,22 @@ async def gateway_defense_middleware(request: Request, call_next):
         request.state.trace_id = trace_id
         span.set_attribute("orchestrator.trace_id", trace_id)
 
+        # Optional authentication guard for /metrics when exposed outside internal Docker network
+        if path == "/metrics" and settings.METRICS_REQUIRE_AUTH:
+            auth_header = request.headers.get("authorization", "")
+            expected = f"Bearer {settings.METRICS_AUTH_TOKEN.strip()}"
+            if not hmac.compare_digest(auth_header, expected):
+                process_time = time.perf_counter() - start_time
+                span.set_attribute("http.status_code", 401)
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Unauthorized metrics access."},
+                    headers={
+                        "X-Trace-Id": trace_id,
+                        "X-Process-Time-Sec": str(round(process_time, 4)),
+                    },
+                )
+
         should_rate_limit = (
             request.method != "OPTIONS"
             and path not in RATE_LIMIT_EXEMPT_PATHS
@@ -384,26 +411,75 @@ async def health_check():
     return {"status": "alive", "version": settings.VERSION}
 
 
+@app.get("/health/live")
+async def liveness_probe():
+    """Process liveness probe — zero external dependency checks."""
+    return {"status": "alive", "version": settings.VERSION}
+
+
+async def _probe_qdrant_nonblocking() -> str:
+    if settings.EMBEDDING_MODE == "disabled" and not getattr(vector_cache, "is_initialized", True):
+        return "disabled"
+    try:
+        # Offload synchronous qdrant-client call so the async event loop never blocks.
+        await asyncio.to_thread(vector_cache.client.get_collections)
+        return "connected"
+    except Exception:
+        return "disconnected"
+
+
+async def _probe_redis() -> str:
+    try:
+        return "connected" if bool(await redis_client.ping()) else "disconnected"
+    except Exception:
+        return "disconnected"
+
+
+@app.get("/health/ready")
+async def health_readiness_probe():
+    """Non-blocking V2 readiness probe distinguishing required vs optional dependencies."""
+    redis_status, qdrant_status, postgres_info = await asyncio.gather(
+        _probe_redis(),
+        _probe_qdrant_nonblocking(),
+        check_postgres_health(),
+    )
+
+    postgres_status = postgres_info["status"]
+    postgres_ok = (not postgres_info["required"]) or postgres_status == "connected"
+    qdrant_ok = qdrant_status in ("connected", "disabled")
+    redis_ok = redis_status == "connected"
+    is_ready = postgres_ok and qdrant_ok and redis_ok
+
+    payload = {
+        "status": "ready" if is_ready else "degraded",
+        "version": settings.VERSION,
+        "dependencies": {
+            "postgres": postgres_info,
+            "redis": {"status": redis_status, "required": True},
+            "qdrant": {"status": qdrant_status, "required": settings.EMBEDDING_MODE != "disabled"},
+            "local_inference": {
+                "status": "ready" if local_llm is not None else "disabled",
+                "required": False,
+                "device": getattr(local_llm, "device", "disabled") if local_llm is not None else "disabled",
+            },
+        },
+    }
+    return JSONResponse(status_code=200 if is_ready else 503, content=payload)
+
+
 @app.get("/ready")
 async def readiness_check():
-    try:
-        redis_ok = bool(await redis_client.ping())
-        redis_status = "connected" if redis_ok else "disconnected"
-    except Exception:
-        redis_status = "disconnected"
+    redis_status, qdrant_status = await asyncio.gather(
+        _probe_redis(),
+        _probe_qdrant_nonblocking(),
+    )
 
-    try:
-        vector_cache.client.get_collections()
-        qdrant_status = "connected"
-    except Exception:
-        qdrant_status = "disconnected"
-
-    is_ready = redis_status == "connected" and qdrant_status == "connected"
+    is_ready = redis_status == "connected" and qdrant_status in ("connected", "disabled")
     payload = {
         "status": "ready" if is_ready else "degraded",
         "redis": redis_status,
         "qdrant": qdrant_status,
-        "gpu_device": local_llm.device,
+        "gpu_device": getattr(local_llm, "device", "disabled") if local_llm is not None else "disabled",
         "gpu_is_busy": gpu_semaphore.locked(),
     }
     return JSONResponse(status_code=200 if is_ready else 503, content=payload)
@@ -412,6 +488,11 @@ async def readiness_check():
 # --- STAGE 2, 3, 4, 8 & 11: The Enterprise Pipeline ---
 @app.post(f"{settings.API_V1_STR}/chat", response_model=ChatResponse)
 async def chat_endpoint(request: ChatRequest, fast_req: Request):
+    if not settings.ALLOW_LEGACY_UNAUTH_CHAT:
+        return JSONResponse(
+            status_code=403,
+            content={"detail": "Legacy unauthenticated /api/v1/chat is disabled."},
+        )
     start_perf = time.perf_counter()
     current_trace_id = getattr(fast_req.state, "trace_id", "unknown")
 
@@ -480,9 +561,9 @@ async def chat_endpoint(request: ChatRequest, fast_req: Request):
     bypass_cache_for_followup = is_followup and len(structured_history) > 0
 
     # --- THREE-TIER SEMANTIC ROUTER ---
-    # Bypassed for PII (prevents cross-user leakage) and active follow-ups (prevents stale/distracting RAG).
+    # Bypassed for PII (prevents cross-user leakage), active follow-ups, or when embeddings are disabled.
     rag_context = ""
-    if not has_pii and not bypass_cache_for_followup:
+    if not has_pii and not bypass_cache_for_followup and prompt_embedding is not None:
         cached_result = None
         cache_lookup_failed = False
         try:
@@ -558,6 +639,8 @@ async def chat_endpoint(request: ChatRequest, fast_req: Request):
     elif has_pii:
         CACHE_EVENTS_COUNTER.labels(result="bypassed_pii").inc()
         print(f"🔒 [PRIVACY] PII detected ({pii_types}). Bypassing global Qdrant cache lookup & storage.")
+    elif prompt_embedding is None:
+        CACHE_EVENTS_COUNTER.labels(result="bypassed_embeddings_disabled").inc()
     else:
         CACHE_EVENTS_COUNTER.labels(result="bypassed_followup").inc()
         print("💬 [MEMORY] Follow-up question with active session history; bypassing global Qdrant cache/RAG.")
@@ -666,7 +749,7 @@ async def chat_endpoint(request: ChatRequest, fast_req: Request):
                 confidence=structured_data.confidence_score,
                 reason_codes=reason_codes,
                 requires_action=structured_data.requires_action,
-                allow_cache=(not has_pii and not bypass_cache_for_followup),
+                allow_cache=(not has_pii and not bypass_cache_for_followup and prompt_embedding is not None),
                 trace_id=current_trace_id,
                 _otel_context=otel_carrier,
             )

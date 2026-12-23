@@ -54,9 +54,13 @@ def _load_main_hardened():
 
     fake_st.SentenceTransformer = _DummyST
 
+    from app.config import settings
+
     sys.modules.pop("app.main", None)
     sys.modules.pop("app.nlp", None)
     with (
+        patch.object(settings, "LOCAL_INFERENCE_ENABLED", True),
+        patch.object(settings, "EMBEDDING_MODE", "local_minilm"),
         patch("redis.asyncio.from_url", return_value=fake_redis),
         patch.dict(
             sys.modules,
@@ -69,6 +73,7 @@ def _load_main_hardened():
         ),
     ):
         mod = importlib.import_module("app.main")
+        importlib.import_module("app.nlp").get_classifier("local_minilm")
     return mod, fake_redis, fake_cache, fake_task
 
 

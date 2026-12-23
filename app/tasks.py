@@ -18,8 +18,23 @@ celery_app = Celery(
     backend=settings.REDIS_URL,
 )
 
-# Celery workers run synchronously by default, so we use a standard Redis client here
-sync_redis = redis.from_url(settings.REDIS_URL, decode_responses=True)
+# Celery workers run synchronously by default; lazily initialize Redis client so imports perform zero I/O.
+_sync_redis_client = None
+
+
+def get_sync_redis():
+    global _sync_redis_client
+    if _sync_redis_client is None:
+        _sync_redis_client = redis.from_url(settings.REDIS_URL, decode_responses=True)
+    return _sync_redis_client
+
+
+class _LazySyncRedisProxy:
+    def __getattr__(self, name: str):
+        return getattr(get_sync_redis(), name)
+
+
+sync_redis = _LazySyncRedisProxy()
 
 
 @celery_app.task(name="audit_and_cache_response")
@@ -56,7 +71,7 @@ def audit_and_cache_response(
         context=parent_ctx,
     ):
         # 1. The Cache Audit (Success Path)
-        if passed_quality and allow_cache:
+        if passed_quality and allow_cache and prompt_embedding is not None:
             vector_cache.store_in_cache(
                 prompt=prompt,
                 embedding=prompt_embedding,
@@ -72,6 +87,9 @@ def audit_and_cache_response(
         if passed_quality and not allow_cache:
             print(f"🔒 [CELERY WORKER] PII prompt passed audit (Score: {confidence}); skipped global Qdrant cache.")
             return {"status": "skipped_pii_cache", "task_id": task_id}
+
+        if passed_quality and prompt_embedding is None:
+            return {"status": "skipped_no_embedding", "task_id": task_id}
 
         # 2. The Optimization Flywheel (Failure Path)
         safe_reasons: List[str] = [str(r) for r in (reason_codes or [])]

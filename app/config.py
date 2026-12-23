@@ -2,22 +2,34 @@ from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
-    # Base Application Metadata
+    # Base Application Metadata & Environment
     PROJECT_NAME: str = "AI Response Orchestrator"
     VERSION: str = "4.1.0"
     API_V1_STR: str = "/api/v1"
+    APP_ENV: str = "development"  # development | test | staging | production
+
+    # Legacy compatibility gate (MUST be false in staging/production)
+    ALLOW_LEGACY_UNAUTH_CHAT: bool = True
 
     # Stage 1: Defense & Routing Config
     REDIS_URL: str = "redis://localhost:6379/0"
     RATE_LIMIT_PER_MINUTE: int = 50
 
-    # Stage 4 & 7: Fallback & Cloud AI Config
-    GROQ_API_KEY: str
+    # Stage 4 & 7: Fallback & Cloud AI Config (optional — gateway boots with zero provider keys)
+    GROQ_API_KEY: str = ""
     GROQ_MODEL: str = "llama-3.1-8b-instant"  # Override in .env if account uses a newer model
     GROQ_TIMEOUT_SECONDS: float = 15.0
 
     # Optional Admin API Key (when set, protects /api/v1/dlq endpoints via X-API-Key header)
     ADMIN_API_KEY: str = ""
+
+    # Metrics protection (internal Docker network default; enable auth when externally exposed)
+    METRICS_REQUIRE_AUTH: bool = False
+    METRICS_AUTH_TOKEN: str = ""
+
+    # Optional Embedding & Local Inference Modes (CPU-only safe defaults; zero downloads on import)
+    EMBEDDING_MODE: str = "disabled"  # disabled | local_minilm | openai_compatible
+    LOCAL_INFERENCE_ENABLED: bool = False
 
     # Stage 4: Concurrency & Local Inference Tuning (RTX 4050 6GB VRAM)
     # Single-flight local execution prevents unsafe concurrent generation & VRAM spikes
@@ -57,9 +69,18 @@ class Settings(BaseSettings):
     OTEL_EXPORTER: str = "none"  # none | console | otlp
     OTEL_EXPORTER_OTLP_ENDPOINT: str = ""
 
-    # Optional PostgreSQL Audit Persistence (disabled by default; no raw PII ever stored)
+    # Optional PostgreSQL Audit / V2 Authoritative Persistence
     POSTGRES_ENABLED: bool = False
     DATABASE_URL: str = ""
+    DATABASE_POOL_SIZE: int = 5
+    DATABASE_MAX_OVERFLOW: int = 10
+    DATABASE_POOL_TIMEOUT: int = 30
+    DATABASE_ECHO: bool = False
+
+    # Data Retention Defaults (days; 0 = unlimited in development)
+    AUDIT_RETENTION_DAYS: int = 90
+    DLQ_RETENTION_DAYS: int = 90
+    USAGE_RETENTION_DAYS: int = 365
 
     # CORS Config
     CORS_ALLOWED_ORIGINS: str = "http://localhost:5173"
@@ -72,6 +93,30 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_bounds(self) -> "Settings":
+        env = self.APP_ENV.strip().lower()
+        if env not in ("development", "test", "staging", "production"):
+            raise ValueError("APP_ENV must be one of: development, test, staging, production")
+        self.APP_ENV = env
+
+        emb_mode = self.EMBEDDING_MODE.strip().lower()
+        if emb_mode not in ("disabled", "local_minilm", "openai_compatible"):
+            raise ValueError("EMBEDDING_MODE must be one of: disabled, local_minilm, openai_compatible")
+        self.EMBEDDING_MODE = emb_mode
+
+        if self.METRICS_REQUIRE_AUTH and not self.METRICS_AUTH_TOKEN.strip():
+            raise ValueError("METRICS_AUTH_TOKEN must be set when METRICS_REQUIRE_AUTH=true")
+
+        if self.APP_ENV in ("staging", "production"):
+            if self.ALLOW_LEGACY_UNAUTH_CHAT:
+                raise ValueError(
+                    "ALLOW_LEGACY_UNAUTH_CHAT must be false in staging/production (fail-closed)."
+                )
+            origins = [o.strip() for o in self.CORS_ALLOWED_ORIGINS.split(",") if o.strip()]
+            if not origins or "*" in origins:
+                raise ValueError(
+                    "CORS_ALLOWED_ORIGINS cannot be empty or contain '*' in staging/production."
+                )
+
         if self.RATE_LIMIT_PER_MINUTE < 1:
             raise ValueError("RATE_LIMIT_PER_MINUTE must be >= 1")
         if self.SEMAPHORE_LIMIT < 1:
@@ -90,6 +135,14 @@ class Settings(BaseSettings):
             raise ValueError("ROUTER_CLOUD_CONFIDENCE_THRESHOLD must be between 0.0 and 1.0")
         if self.SESSION_HISTORY_MAX_CHARS < 64:
             raise ValueError("SESSION_HISTORY_MAX_CHARS must be >= 64")
+        if self.DATABASE_POOL_SIZE < 1:
+            raise ValueError("DATABASE_POOL_SIZE must be >= 1")
+        if self.DATABASE_MAX_OVERFLOW < 0:
+            raise ValueError("DATABASE_MAX_OVERFLOW must be >= 0")
+        if self.DATABASE_POOL_TIMEOUT < 1:
+            raise ValueError("DATABASE_POOL_TIMEOUT must be >= 1")
+        if self.AUDIT_RETENTION_DAYS < 0 or self.DLQ_RETENTION_DAYS < 0 or self.USAGE_RETENTION_DAYS < 0:
+            raise ValueError("Retention days must be >= 0 (0 = unlimited)")
         return self
 
 settings = Settings()

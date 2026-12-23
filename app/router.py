@@ -242,6 +242,14 @@ class HybridRouter:
         skip_semantic_drift: bool = False,
     ) -> tuple:
         """Executes safely on local RTX 4050 with accurate single-writer queue/active metrics."""
+        if self.local_engine is None:
+            return (
+                self._build_fallback_payload(intent_category),
+                "fallback_local_error",
+                0.0,
+                ["LOCAL_INFERENCE_DISABLED"],
+            )
+
         if is_privacy_lock:
             source_name = "local_rtx_4050_privacy_lock"
         elif failover:
