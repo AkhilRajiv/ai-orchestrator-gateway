@@ -137,7 +137,9 @@ async function parseErrorDetail(resp: Response): Promise<string> {
 }
 
 export async function fetchObservabilitySummary(): Promise<ObservabilitySummary> {
-  const resp = await fetch(`${API_BASE_URL}/api/v1/observability/summary`);
+  const resp = await fetch(`${API_BASE_URL}/api/v1/observability/summary`, {
+    credentials: "include",
+  });
   if (!resp.ok) {
     throw new Error(await parseErrorDetail(resp));
   }
@@ -153,7 +155,9 @@ export async function fetchDlqItems(params: {
   if (params.limit !== undefined) search.set("limit", String(params.limit));
   if (params.offset !== undefined) search.set("offset", String(params.offset));
   if (params.q && params.q.trim()) search.set("q", params.q.trim());
-  const resp = await fetch(`${API_BASE_URL}/api/v1/dlq?${search.toString()}`);
+  const resp = await fetch(`${API_BASE_URL}/api/v1/dlq?${search.toString()}`, {
+    credentials: "include",
+  });
   if (!resp.ok) {
     throw new Error(await parseErrorDetail(resp));
   }
@@ -163,6 +167,7 @@ export async function fetchDlqItems(params: {
 export async function retryDlqItem(taskId: string): Promise<DlqActionResponse> {
   const resp = await fetch(`${API_BASE_URL}/api/v1/dlq/${encodeURIComponent(taskId)}/retry`, {
     method: "POST",
+    credentials: "include",
   });
   if (!resp.ok) {
     throw new Error(await parseErrorDetail(resp));
@@ -173,6 +178,7 @@ export async function retryDlqItem(taskId: string): Promise<DlqActionResponse> {
 export async function deleteDlqItem(taskId: string): Promise<DlqActionResponse> {
   const resp = await fetch(`${API_BASE_URL}/api/v1/dlq/${encodeURIComponent(taskId)}`, {
     method: "DELETE",
+    credentials: "include",
   });
   if (!resp.ok) {
     throw new Error(await parseErrorDetail(resp));

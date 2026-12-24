@@ -18,10 +18,16 @@ from app.metrics import DLQ_SIZE_GAUGE
 def verify_admin_access(x_api_key: Optional[str] = Header(default=None)) -> None:
     """
     When ADMIN_API_KEY is configured, enforces constant-time X-API-Key authentication
-    on administrative DLQ endpoints. Disabled in local dev when ADMIN_API_KEY is empty.
+    on administrative DLQ endpoints. In staging/production, fails closed (503) if
+    ADMIN_API_KEY is unset. Disabled only in local development/test when empty.
     """
     expected = settings.ADMIN_API_KEY.strip()
     if not expected:
+        if settings.APP_ENV in ("staging", "production"):
+            raise HTTPException(
+                status_code=503,
+                detail="Administrative DLQ access is disabled until ADMIN_API_KEY is configured.",
+            )
         return
     if not x_api_key or not hmac.compare_digest(x_api_key, expected):
         raise HTTPException(
@@ -109,6 +115,8 @@ def build_dlq_record(
     pii_detected: bool = False,
     allow_cache: bool = True,
     task_id: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Constructs a privacy-safe DLQ entry stored in Redis.
@@ -119,6 +127,7 @@ def build_dlq_record(
     record: Dict[str, Any] = {
         "task_id": task_id or f"dlq_{uuid4().hex[:16]}",
         "trace_id": trace_id,
+        "tenant_id": str(tenant_id) if tenant_id else None,
         "timestamp": now_ts,
         "created_at": datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat(),
         "category": category or "general_chat",
@@ -144,6 +153,7 @@ def build_dlq_record(
             "prompt_embedding": list(prompt_embedding),
             "response": response,
             "requires_action": bool(requires_action),
+            **({"user_id": str(user_id)} if user_id else {}),
         }
     return record
 
@@ -205,6 +215,7 @@ def sanitize_dlq_record(record: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "task_id": record["task_id"],
         "trace_id": record.get("trace_id"),
+        "tenant_id": record.get("tenant_id"),
         "created_at": record.get("created_at"),
         "category": record.get("category", "unknown"),
         "error_category": record.get("error_category", "audit_failure"),
@@ -367,6 +378,11 @@ async def retry_dlq_item(task_id: str):
         record["last_error"] = None
 
         try:
+            audit_kwargs: Dict[str, Any] = {}
+            if record.get("tenant_id"):
+                audit_kwargs["tenant_id"] = record["tenant_id"]
+            if retry_payload.get("user_id"):
+                audit_kwargs["user_id"] = retry_payload["user_id"]
             audit_task.delay(
                 prompt=retry_payload["prompt"],
                 prompt_embedding=retry_payload["prompt_embedding"],
@@ -378,6 +394,7 @@ async def retry_dlq_item(task_id: str):
                 allow_cache=True,
                 trace_id=record.get("trace_id"),
                 task_id=task_id,
+                **audit_kwargs,
             )
         except Exception as exc:
             record["status"] = "retry_failed"

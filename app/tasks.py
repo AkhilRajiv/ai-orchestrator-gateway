@@ -40,7 +40,7 @@ sync_redis = _LazySyncRedisProxy()
 @celery_app.task(name="audit_and_cache_response")
 def audit_and_cache_response(
     prompt: str,
-    prompt_embedding: list,
+    prompt_embedding: list | None,
     response: str,
     category: str,
     confidence: float,
@@ -49,6 +49,9 @@ def audit_and_cache_response(
     allow_cache: bool = True,
     trace_id: Optional[str] = None,
     task_id: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    conversation_id: Optional[str] = None,
     _otel_context: Optional[Dict[str, str]] = None,
 ):
     """
@@ -72,6 +75,13 @@ def audit_and_cache_response(
     ):
         # 1. The Cache Audit (Success Path)
         if passed_quality and allow_cache and prompt_embedding is not None:
+            store_kwargs = {}
+            if tenant_id is not None:
+                store_kwargs["tenant_id"] = tenant_id
+            if user_id is not None:
+                store_kwargs["user_id"] = user_id
+            if conversation_id is not None:
+                store_kwargs["conversation_id"] = conversation_id
             vector_cache.store_in_cache(
                 prompt=prompt,
                 embedding=prompt_embedding,
@@ -80,6 +90,7 @@ def audit_and_cache_response(
                 confidence=confidence,
                 requires_action=requires_action,
                 reason_codes=reason_codes,
+                **store_kwargs,
             )
             print(f"✅ [CELERY WORKER] Audit passed. Memorized answer in Qdrant (Score: {confidence}).")
             return {"status": "cached", "task_id": task_id}
@@ -109,6 +120,8 @@ def audit_and_cache_response(
             pii_detected=not allow_cache,
             allow_cache=allow_cache,
             task_id=task_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
         )
 
         if task_id:

@@ -22,7 +22,7 @@ services:
       dockerfile: Dockerfile.backend
     container_name: orchestrator_api
     ports:
-      - "8000:8000"
+      - "${BACKEND_BIND_HOST:-127.0.0.1}:8000:8000"
     environment:
       - APP_ENV=${APP_ENV:-development}
       - ALLOW_LEGACY_UNAUTH_CHAT=${ALLOW_LEGACY_UNAUTH_CHAT:-true}
@@ -30,6 +30,10 @@ services:
       - LOCAL_INFERENCE_ENABLED=${LOCAL_INFERENCE_ENABLED:-false}
       - METRICS_REQUIRE_AUTH=${METRICS_REQUIRE_AUTH:-false}
       - METRICS_AUTH_TOKEN=${METRICS_AUTH_TOKEN:-}
+      - OBSERVABILITY_REQUIRE_AUTH=${OBSERVABILITY_REQUIRE_AUTH:-false}
+      - AUTH_RATE_LIMIT_FAIL_CLOSED=${AUTH_RATE_LIMIT_FAIL_CLOSED:-false}
+      - SESSION_COOKIE_SECURE=${SESSION_COOKIE_SECURE:-false}
+      - CSRF_SECRET_KEY=${CSRF_SECRET_KEY:-}
       - REDIS_URL=redis://redis:6379/0
       - QDRANT_URL=http://qdrant:6333
       - PROMETHEUS_URL=http://prometheus:9090

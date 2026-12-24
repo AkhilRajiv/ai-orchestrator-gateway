@@ -57,20 +57,22 @@ jobs:
 
       - name: Python AST syntax check
         run: |
-          python -c "
+          python - <<'EOF'
           import ast, glob
           files = sorted(set(
               glob.glob('*.py')
               + glob.glob('app/*.py')
+              + glob.glob('app/auth/*.py')
               + glob.glob('app/db/*.py')
               + glob.glob('alembic/*.py')
               + glob.glob('alembic/versions/*.py')
               + glob.glob('tests/*.py')
+              + glob.glob('tests/integration/*.py')
           ))
           for f in files:
               ast.parse(open(f, encoding='utf-8').read(), filename=f)
           print(f'AST OK: {len(files)} files')
-          "
+          EOF
 
       - name: Run backend unit test suite
         run: python -m unittest discover -s tests -v
@@ -155,7 +157,7 @@ jobs:
 
       - name: Verify async PostgreSQL health check against live container
         run: |
-          python -c "
+          python - <<'EOF'
           import asyncio
           from app.db.session import check_postgres_health, dispose_db_engine
           async def main():
@@ -164,7 +166,12 @@ jobs:
               await dispose_db_engine()
               print('Async Postgres health check PASSED')
           asyncio.run(main())
-          "
+          EOF
+
+      - name: Run live Phase 2/2.1 PostgreSQL + Argon2id integration suite
+        env:
+          RUN_LIVE_PG_TESTS: "1"
+        run: python -m unittest tests/integration/test_phase2_live_pg.py -v
 
   frontend:
     name: Frontend (TypeScript, ESLint, Build)

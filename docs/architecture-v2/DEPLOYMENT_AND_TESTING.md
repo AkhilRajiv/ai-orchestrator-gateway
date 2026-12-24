@@ -41,6 +41,29 @@
 - **Environment separation:** `APP_ENV=development | test | staging | production`.
 - **Retention defaults:** `AUDIT_RETENTION_DAYS=90`, `DLQ_RETENTION_DAYS=90`, `USAGE_RETENTION_DAYS=365` (`0` = unlimited in `development`).
 - **Trusted proxy configuration:** `TRUSTED_PROXY_IPS` configures `X-Forwarded-For` parsing so rate limiting uses the real client IP behind Nginx/Caddy without trusting spoofed headers.
+- **Auth rate-limit failure policy:** `AUTH_RATE_LIMIT_FAIL_CLOSED` defaults to `false` in `development`/`test` (fails open on Redis errors for offline local dev) and is **forced `true`** in `staging`/`production` (returns HTTP `503` if Redis is unavailable).
+- **DLQ admin authentication policy:** In `staging`/`production`, `/api/v1/dlq` fails closed with HTTP `503` when `ADMIN_API_KEY` is unset (never anonymous).
+- **Observability authentication policy:** `OBSERVABILITY_REQUIRE_AUTH` defaults to `false` in `development`/`test` and is **forced `true`** in `staging`/`production` — `/api/v1/observability/*` requires either a valid `X-API-Key` matching `ADMIN_API_KEY` or an authenticated platform-admin session/API key (`401`/`403`).
+- **Multi-tab CSRF policy:** `CSRF_SECRET_KEY` (>= 32 chars) is **required** in `staging`/`production` (fail closed at startup). Browser CSRF tokens are derived via HMAC-SHA256 bound strictly to `(session_id, sessions.csrf_token_hash)` so concurrent browser tabs stay synchronized without invalidating each other; session revocation or re-login invalidates the token immediately.
+- **Compose port binding:** `docker-compose.yml` and `docker-compose.app.yml` bind infrastructure and backend ports to `127.0.0.1` by default (`INFRA_BIND_HOST`, `BACKEND_BIND_HOST`) so production deployments expose traffic only through a TLS reverse proxy (Caddy/Nginx).
+
+### First-Administrator Bootstrap Procedure (Fresh Deployment)
+
+Public self-registration and hardcoded default admin passwords are disabled. On a fresh PostgreSQL database after running `alembic upgrade head`:
+
+1. Set `DATABASE_URL` (via deployment `.env` or secret mount) and run the operator-only CLI inside the backend container or host environment:
+   ```bash
+   python -m app.cli bootstrap-admin --email admin@example.com --display-name "Platform Admin"
+   ```
+   For non-interactive automation, pipe the password over stdin (never pass it as a CLI flag):
+   ```bash
+   printf '%s\n' "$INITIAL_ADMIN_PASSWORD" | python -m app.cli bootstrap-admin \
+     --email admin@example.com --display-name "Platform Admin" --password-stdin
+   ```
+2. The command acquires a PostgreSQL `pg_advisory_xact_lock`, creates the first `is_platform_admin=true` user, personal workspace tenant, owner membership, preferences, and `system.admin_bootstrapped` audit event in a single transaction, and **refuses** any subsequent bootstrap attempt.
+3. Unset any temporary password variable after bootstrap.
+4. Sign in via `POST /api/v1/auth/login` (or the `/login` UI) and issue invitations via `POST /api/v1/invites` / `POST /api/v1/admin/invites`, or run `python -m app.cli create-invite --email user@example.com --role member`.
+5. Note on legacy endpoints: `/api/v1/dlq` currently uses `ADMIN_API_KEY` (`X-API-Key`, fail-closed in `staging`/`production`) and `/api/v1/observability/*` remains platform-level telemetry; unifying them under session RBAC is scheduled for later phases.
 
 ---
 

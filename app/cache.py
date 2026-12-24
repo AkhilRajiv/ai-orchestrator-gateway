@@ -23,14 +23,39 @@ class SemanticCache:
                 ),
             )
 
-    def search_cache(self, query_embedding: list[float], threshold: float):
+    def search_cache(
+        self,
+        query_embedding: list[float],
+        threshold: float,
+        *,
+        tenant_id: str | None = None,
+        user_id: str | None = None,
+    ):
         """
-        Searches the cache for a highly similar past prompt using Qdrant's Query API
-        and a dynamically injected threshold from config. Returns both payload AND score.
+        Searches the cache for a highly similar past prompt using Qdrant's Query API.
+        When ``tenant_id`` is provided, strictly enforces tenant-scoped filtering (ADR-007).
         """
+        query_filter = None
+        if tenant_id is not None:
+            must = [
+                models.FieldCondition(
+                    key="tenant_id",
+                    match=models.MatchValue(value=str(tenant_id)),
+                )
+            ]
+            if user_id is not None:
+                must.append(
+                    models.FieldCondition(
+                        key="user_id",
+                        match=models.MatchValue(value=str(user_id)),
+                    )
+                )
+            query_filter = models.Filter(must=must)
+
         search_result = self.client.query_points(
             collection_name=self.collection_name,
             query=query_embedding,
+            query_filter=query_filter,
             limit=1,
             score_threshold=threshold,
         ).points
@@ -52,23 +77,35 @@ class SemanticCache:
         confidence: float,
         requires_action: bool = False,
         reason_codes: list[str] | None = None,
+        *,
+        tenant_id: str | None = None,
+        user_id: str | None = None,
+        conversation_id: str | None = None,
     ):
-        """Saves a successfully generated, non-PII AI response and analytical metadata into Qdrant."""
+        """Saves a successfully generated, non-PII AI response and tenant metadata into Qdrant."""
+        payload = {
+            "prompt": prompt,
+            "response": response,
+            "category": category,
+            "confidence_score": float(confidence),
+            "requires_action": bool(requires_action),
+            "reason_codes": list(reason_codes or []),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if tenant_id is not None:
+            payload["tenant_id"] = str(tenant_id)
+        if user_id is not None:
+            payload["user_id"] = str(user_id)
+        if conversation_id is not None:
+            payload["conversation_id"] = str(conversation_id)
+
         self.client.upsert(
             collection_name=self.collection_name,
             points=[
                 models.PointStruct(
                     id=str(uuid4()),
                     vector=embedding,
-                    payload={
-                        "prompt": prompt,
-                        "response": response,
-                        "category": category,
-                        "confidence_score": float(confidence),
-                        "requires_action": bool(requires_action),
-                        "reason_codes": list(reason_codes or []),
-                        "created_at": datetime.now(timezone.utc).isoformat(),
-                    },
+                    payload=payload,
                 )
             ],
         )

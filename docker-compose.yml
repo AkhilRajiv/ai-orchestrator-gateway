@@ -16,7 +16,7 @@ services:
     image: qdrant/qdrant:${QDRANT_IMAGE_TAG:-v1.15.4}
     container_name: orchestrator_cache
     ports:
-      - "6333:6333"
+      - "${INFRA_BIND_HOST:-127.0.0.1}:6333:6333"
     volumes:
       - ./qdrant_data:/qdrant/storage
     healthcheck:
@@ -30,7 +30,7 @@ services:
     image: redis:${REDIS_IMAGE_TAG:-7.4.0-alpine3.20}
     container_name: orchestrator_redis
     ports:
-      - "6379:6379"
+      - "${INFRA_BIND_HOST:-127.0.0.1}:6379:6379"
     volumes:
       - ./redis_data:/data
     command: ["redis-server", "--appendonly", "yes"]
@@ -45,7 +45,7 @@ services:
     image: prom/prometheus:${PROMETHEUS_IMAGE_TAG:-v3.14.0}
     container_name: orchestrator_metrics
     ports:
-      - "9090:9090"
+      - "${INFRA_BIND_HOST:-127.0.0.1}:9090:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./alert.rules.yml:/etc/prometheus/alert.rules.yml:ro
@@ -67,7 +67,7 @@ services:
     image: grafana/grafana:${GRAFANA_IMAGE_TAG:-13.4.0}
     container_name: orchestrator_dashboard
     ports:
-      - "3000:3000"
+      - "${INFRA_BIND_HOST:-127.0.0.1}:3000:3000"
     environment:
       - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
       - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-change-me-in-env}
@@ -88,7 +88,7 @@ services:
     image: prom/alertmanager:${ALERTMANAGER_IMAGE_TAG:-v0.28.0}
     container_name: orchestrator_alertmanager
     ports:
-      - "9093:9093"
+      - "${INFRA_BIND_HOST:-127.0.0.1}:9093:9093"
     volumes:
       - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
     healthcheck:
@@ -104,7 +104,7 @@ services:
     container_name: orchestrator_postgres
     profiles: ["postgres"]
     ports:
-      - "5432:5432"
+      - "${INFRA_BIND_HOST:-127.0.0.1}:5432:5432"
     environment:
       - POSTGRES_DB=${POSTGRES_DB:-orchestrator}
       - POSTGRES_USER=${POSTGRES_USER:-orchestrator}

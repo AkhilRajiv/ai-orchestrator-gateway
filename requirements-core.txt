@@ -25,6 +25,9 @@ alembic>=1.14,<2.0
 psycopg[binary,pool]>=3.2,<4.0
 greenlet>=3.1,<4.0
 
+# Identity, password hashing & auth (Phase 2)
+argon2-cffi>=23.1,<26.0
+
 # Observability & tracing
 prometheus-client==0.25.0
 prometheus-fastapi-instrumentator==8.0.0

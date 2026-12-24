@@ -1,8 +1,9 @@
 from datetime import datetime, timezone
-from typing import Any, Dict
+import hmac
+from typing import Any, Dict, Optional
 
 import httpx
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 from app.config import settings
 from app.database import audit_store
@@ -14,7 +15,74 @@ from app.metrics import (
 )
 from app.tracing import get_tracing_status
 
-router = APIRouter(prefix=f"{settings.API_V1_STR}/observability", tags=["observability"])
+
+async def verify_observability_access(
+    request: Request,
+    x_api_key: Optional[str] = Header(default=None),
+) -> None:
+    """Protects platform telemetry endpoints in staging/production (or when opted in).
+
+    - In ``development``/``test`` with ``OBSERVABILITY_REQUIRE_AUTH=false``, allows local access.
+    - In ``staging``/``production`` (or when ``OBSERVABILITY_REQUIRE_AUTH=true``), fails closed
+      and requires EITHER:
+        1. Valid constant-time ``X-API-Key`` matching ``ADMIN_API_KEY``, OR
+        2. Authenticated platform-admin session/API key (``Permission.PLATFORM_ADMIN``).
+    """
+    require_auth = bool(
+        settings.OBSERVABILITY_REQUIRE_AUTH
+        or settings.APP_ENV in ("staging", "production")
+    )
+    if not require_auth:
+        return
+
+    expected_key = settings.ADMIN_API_KEY.strip()
+    if x_api_key is not None:
+        if expected_key and hmac.compare_digest(x_api_key, expected_key):
+            return
+        raise HTTPException(
+            status_code=401,
+            detail="Missing or invalid X-API-Key for observability endpoint.",
+        )
+
+    has_auth_cred = bool(
+        request.headers.get("authorization")
+        or request.cookies.get(settings.SESSION_COOKIE_NAME)
+    )
+    if not has_auth_cred:
+        raise HTTPException(
+            status_code=401,
+            detail="Platform administrator authentication required for observability endpoints.",
+        )
+
+    from app.auth.context import Permission, has_permission
+    from app.auth.dependencies import resolve_request_auth
+    from app.db.session import get_session_factory
+
+    try:
+        factory = get_session_factory()
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication store unavailable for observability access.",
+        ) from exc
+
+    async with factory() as db_sess:
+        resolved = await resolve_request_auth(request, db_sess)
+        if resolved is None:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        ctx = resolved[0]
+        if not has_permission(ctx, Permission.PLATFORM_ADMIN):
+            raise HTTPException(
+                status_code=403,
+                detail="Platform administrator access required.",
+            )
+
+
+router = APIRouter(
+    prefix=f"{settings.API_V1_STR}/observability",
+    tags=["observability"],
+    dependencies=[Depends(verify_observability_access)],
+)
 
 # Runtime dependencies injected by app.main
 _deps: Dict[str, Any] = {

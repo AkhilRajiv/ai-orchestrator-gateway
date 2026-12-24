@@ -107,12 +107,19 @@ class InviteToken(Base):
     __tablename__ = "invite_tokens"
     __table_args__ = (
         CheckConstraint("char_length(token_hash) = 64", name="invite_token_hash_len"),
+        CheckConstraint("role IN ('owner', 'admin', 'member')", name="invite_role"),
         Index("ix_invite_tokens_expires_at", "expires_at"),
+        Index("ix_invite_tokens_tenant_id", "tenant_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     token_hash: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
     email_hint: Mapped[str | None] = mapped_column(CITEXT, nullable=True)
+    # NULL = creates a brand-new personal workspace on acceptance; non-NULL = joins existing tenant
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE"), nullable=True
+    )
+    role: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'member'"))
     created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
@@ -122,6 +129,7 @@ class InviteToken(Base):
     grant_platform_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 

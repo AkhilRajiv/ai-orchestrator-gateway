@@ -82,6 +82,19 @@ class Settings(BaseSettings):
     DLQ_RETENTION_DAYS: int = 90
     USAGE_RETENTION_DAYS: int = 365
 
+    # Phase 2 Auth, Session, Invite & CSRF Settings
+    SESSION_COOKIE_NAME: str = "aog_session"
+    SESSION_COOKIE_SECURE: bool = False  # Forced True in staging/production
+    SESSION_COOKIE_SAMESITE: str = "lax"
+    SESSION_IDLE_TTL_HOURS: int = 24 * 14
+    INVITE_TTL_HOURS: int = 24 * 7
+    CSRF_HEADER_NAME: str = "X-CSRF-Token"
+    CSRF_SECRET_KEY: str = ""  # Required (>=32 chars) in staging/production
+    OBSERVABILITY_REQUIRE_AUTH: bool = False  # Forced True in staging/production
+    LOGIN_RATE_LIMIT_PER_MINUTE: int = 10
+    AUTH_RATE_LIMIT_FAIL_CLOSED: bool = False  # Forced True in staging/production
+    API_KEY_LAST_USED_DEBOUNCE_SECONDS: int = 60
+
     # CORS Config
     CORS_ALLOWED_ORIGINS: str = "http://localhost:5173"
 
@@ -116,6 +129,18 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "CORS_ALLOWED_ORIGINS cannot be empty or contain '*' in staging/production."
                 )
+            if not self.SESSION_COOKIE_SECURE:
+                raise ValueError(
+                    "SESSION_COOKIE_SECURE must be true in staging/production."
+                )
+            if not self.DATABASE_URL.strip():
+                raise ValueError(
+                    "DATABASE_URL must be configured in staging/production."
+                )
+            if len(self.CSRF_SECRET_KEY.strip()) < 32:
+                raise ValueError(
+                    "CSRF_SECRET_KEY must be at least 32 characters in staging/production."
+                )
 
         if self.RATE_LIMIT_PER_MINUTE < 1:
             raise ValueError("RATE_LIMIT_PER_MINUTE must be >= 1")
@@ -143,6 +168,13 @@ class Settings(BaseSettings):
             raise ValueError("DATABASE_POOL_TIMEOUT must be >= 1")
         if self.AUDIT_RETENTION_DAYS < 0 or self.DLQ_RETENTION_DAYS < 0 or self.USAGE_RETENTION_DAYS < 0:
             raise ValueError("Retention days must be >= 0 (0 = unlimited)")
+        if self.SESSION_COOKIE_SAMESITE.strip().lower() not in ("lax", "strict", "none"):
+            raise ValueError("SESSION_COOKIE_SAMESITE must be one of: lax, strict, none")
+        self.SESSION_COOKIE_SAMESITE = self.SESSION_COOKIE_SAMESITE.strip().lower()
+        if self.SESSION_IDLE_TTL_HOURS < 1 or self.INVITE_TTL_HOURS < 1:
+            raise ValueError("SESSION_IDLE_TTL_HOURS and INVITE_TTL_HOURS must be >= 1")
+        if self.LOGIN_RATE_LIMIT_PER_MINUTE < 1:
+            raise ValueError("LOGIN_RATE_LIMIT_PER_MINUTE must be >= 1")
         return self
 
 settings = Settings()

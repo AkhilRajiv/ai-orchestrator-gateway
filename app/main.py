@@ -20,6 +20,7 @@ from fastapi.responses import JSONResponse
 from prometheus_fastapi_instrumentator import Instrumentator
 import redis.asyncio as redis
 
+from app.auth.router import configure_auth_dependencies, router as auth_router
 from app.cache import vector_cache
 from app.config import settings
 from app.database import audit_store
@@ -87,6 +88,7 @@ configure_dlq_dependencies(
     redis_client=redis_client,
     audit_task=audit_and_cache_response,
 )
+configure_auth_dependencies(redis_client=redis_client)
 
 background_tasks: set[asyncio.Task] = set()
 
@@ -154,6 +156,7 @@ async def _safe_unhandled_exception_handler(request: Request, _exc: Exception):
         headers={"X-Trace-Id": trace_id},
     )
 
+app.include_router(auth_router)
 app.include_router(observability_router)
 app.include_router(dlq_router)
 
@@ -353,6 +356,7 @@ async def gateway_defense_middleware(request: Request, call_next):
         should_rate_limit = (
             request.method != "OPTIONS"
             and path not in RATE_LIMIT_EXEMPT_PATHS
+            and not path.startswith(f"{settings.API_V1_STR}/auth")
             and not path.startswith(f"{settings.API_V1_STR}/observability")
             and not path.startswith(f"{settings.API_V1_STR}/dlq")
         )
@@ -488,7 +492,25 @@ async def readiness_check():
 # --- STAGE 2, 3, 4, 8 & 11: The Enterprise Pipeline ---
 @app.post(f"{settings.API_V1_STR}/chat", response_model=ChatResponse)
 async def chat_endpoint(request: ChatRequest, fast_req: Request):
-    if not settings.ALLOW_LEGACY_UNAUTH_CHAT:
+    tenant_ctx = None
+    has_auth_cred = bool(
+        fast_req.headers.get("authorization")
+        or fast_req.cookies.get(settings.SESSION_COOKIE_NAME)
+    )
+    if has_auth_cred:
+        from app.auth.context import Permission, has_permission
+        from app.auth.dependencies import resolve_request_auth
+        from app.db.session import get_session_factory
+
+        factory = get_session_factory()
+        async with factory() as db_sess:
+            resolved = await resolve_request_auth(fast_req, db_sess)
+            if resolved is None:
+                return JSONResponse(status_code=401, content={"detail": "Authentication required."})
+            tenant_ctx = resolved[0]
+            if not has_permission(tenant_ctx, Permission.CHAT_INVOKE):
+                return JSONResponse(status_code=403, content={"detail": "Missing required scope: chat:invoke"})
+    elif not settings.ALLOW_LEGACY_UNAUTH_CHAT:
         return JSONResponse(
             status_code=403,
             content={"detail": "Legacy unauthenticated /api/v1/chat is disabled."},
@@ -549,7 +571,11 @@ async def chat_endpoint(request: ChatRequest, fast_req: Request):
         intent_span.set_attribute("intent.is_followup", is_followup)
         intent_span.set_attribute("intent.is_ambiguous", is_ambiguous)
 
-    session_key = f"session:{request.session_id}"
+    session_key = (
+        f"sess_hot:{tenant_ctx.tenant_id}:{request.session_id}"
+        if tenant_ctx is not None
+        else f"session:{request.session_id}"
+    )
 
     # --- STAGE 11: LOAD STRUCTURED CONVERSATION HISTORY (before cache check so follow-ups stay contextual) ---
     try:
@@ -568,10 +594,18 @@ async def chat_endpoint(request: ChatRequest, fast_req: Request):
         cache_lookup_failed = False
         try:
             with start_span("cache.qdrant_lookup") as cache_span:
-                cached_result = vector_cache.search_cache(
-                    query_embedding=prompt_embedding,
-                    threshold=settings.NEAR_MISS_THRESHOLD,
-                )
+                if tenant_ctx is not None:
+                    cached_result = vector_cache.search_cache(
+                        query_embedding=prompt_embedding,
+                        threshold=settings.NEAR_MISS_THRESHOLD,
+                        tenant_id=str(tenant_ctx.tenant_id),
+                        user_id=str(tenant_ctx.user_id),
+                    )
+                else:
+                    cached_result = vector_cache.search_cache(
+                        query_embedding=prompt_embedding,
+                        threshold=settings.NEAR_MISS_THRESHOLD,
+                    )
                 cache_span.set_attribute("cache.found", bool(cached_result))
                 if cached_result:
                     cache_span.set_attribute("cache.score", float(cached_result["score"]))
@@ -741,6 +775,10 @@ async def chat_endpoint(request: ChatRequest, fast_req: Request):
         otel_carrier = inject_trace_context()
         audit_enqueued = False
         try:
+            audit_kwargs = {}
+            if tenant_ctx is not None:
+                audit_kwargs["tenant_id"] = str(tenant_ctx.tenant_id)
+                audit_kwargs["user_id"] = str(tenant_ctx.user_id)
             audit_and_cache_response.delay(
                 prompt=safe_prompt,
                 prompt_embedding=prompt_embedding,
@@ -752,6 +790,7 @@ async def chat_endpoint(request: ChatRequest, fast_req: Request):
                 allow_cache=(not has_pii and not bypass_cache_for_followup and prompt_embedding is not None),
                 trace_id=current_trace_id,
                 _otel_context=otel_carrier,
+                **audit_kwargs,
             )
             audit_enqueued = True
             print("⚡ [API] Response generated. Handed cache auditing to background Celery worker.")
