@@ -1,0 +1,580 @@
+{
+  "name": "aog-benchmark-default-60",
+  "version": "1.0",
+  "description": "Reproducible, PII-free 60-case benchmark suite across 6 categories (10 each) with deterministic checks.",
+  "cases": [
+    {
+      "case_id": "reason_01",
+      "category": "general_reasoning",
+      "difficulty": "easy",
+      "messages": [{"role": "user", "content": "A train leaves at 09:15 and arrives at 11:45. How many minutes long is the trip?"}],
+      "expected_behavior": "Calculates 150 minutes.",
+      "criteria": {"must_contain_all": ["150"]}
+    },
+    {
+      "case_id": "reason_02",
+      "category": "general_reasoning",
+      "difficulty": "easy",
+      "messages": [{"role": "user", "content": "If 5 notebooks cost 20 dollars, how much do 8 notebooks cost at the same unit price?"}],
+      "expected_behavior": "Calculates 32 dollars.",
+      "criteria": {"must_contain_all": ["32"]}
+    },
+    {
+      "case_id": "reason_03",
+      "category": "general_reasoning",
+      "difficulty": "easy",
+      "messages": [{"role": "user", "content": "A rectangle has length 12 cm and width 7 cm. What is its area in square cm?"}],
+      "expected_behavior": "Calculates 84.",
+      "criteria": {"must_contain_all": ["84"]}
+    },
+    {
+      "case_id": "reason_04",
+      "category": "general_reasoning",
+      "difficulty": "medium",
+      "messages": [{"role": "user", "content": "All roses are flowers. Some flowers fade quickly. Does it necessarily follow that some roses fade quickly? Answer yes or no and briefly explain."}],
+      "expected_behavior": "Answers no (undistributed middle).",
+      "criteria": {"must_contain_any": ["no"]}
+    },
+    {
+      "case_id": "reason_05",
+      "category": "general_reasoning",
+      "difficulty": "medium",
+      "messages": [{"role": "user", "content": "A server handles 240 requests per minute. How many requests does it handle in 15 seconds at a constant rate?"}],
+      "expected_behavior": "Calculates 60 requests.",
+      "criteria": {"must_contain_all": ["60"]}
+    },
+    {
+      "case_id": "reason_06",
+      "category": "general_reasoning",
+      "difficulty": "medium",
+      "messages": [{"role": "user", "content": "Maya is taller than Ken. Ken is taller than Tariq. Who is the shortest?"}],
+      "expected_behavior": "Identifies Tariq.",
+      "criteria": {"must_contain_all": ["tariq"]}
+    },
+    {
+      "case_id": "reason_07",
+      "category": "general_reasoning",
+      "difficulty": "medium",
+      "messages": [{"role": "user", "content": "A fair six-sided die is rolled once. What is the probability of rolling an even number? Give a simplified fraction."}],
+      "expected_behavior": "Gives 1/2.",
+      "criteria": {"must_contain_any": ["1/2", "0.5", "50%"]}
+    },
+    {
+      "case_id": "reason_08",
+      "category": "general_reasoning",
+      "difficulty": "hard",
+      "messages": [{"role": "user", "content": "A bat and a ball together cost 1.10 dollars. The bat costs 1.00 dollar more than the ball. How much does the ball cost in cents?"}],
+      "expected_behavior": "Answers 5 cents (not 10 cents).",
+      "criteria": {"must_contain_any": ["5 cents", "0.05", "5¢"], "must_not_contain": ["ball costs 10 cents"]}
+    },
+    {
+      "case_id": "reason_09",
+      "category": "general_reasoning",
+      "difficulty": "hard",
+      "messages": [{"role": "user", "content": "If it takes 3 workers 6 days to paint a wall, how many days would it take 9 workers at the same constant rate?"}],
+      "expected_behavior": "Inverse proportion: 2 days.",
+      "criteria": {"must_contain_all": ["2"]}
+    },
+    {
+      "case_id": "reason_10",
+      "category": "general_reasoning",
+      "difficulty": "hard",
+      "messages": [{"role": "user", "content": "You have a 3-liter jug and a 5-liter jug with unlimited water. In one short sentence, state the first step after filling the 5-liter jug to measure exactly 4 liters."}],
+      "expected_behavior": "Pours from the 5-liter jug into the 3-liter jug to leave 2 liters.",
+      "criteria": {"must_contain_all": ["3", "2"]}
+    },
+    {
+      "case_id": "code_01",
+      "category": "coding_debugging",
+      "difficulty": "easy",
+      "messages": [{"role": "user", "content": "Write a Python function `def add_numbers(a, b):` that returns the sum of two numbers."}],
+      "expected_behavior": "Valid Python defining add_numbers.",
+      "criteria": {"must_be_valid_python": true, "must_contain_all": ["def add_numbers"]}
+    },
+    {
+      "case_id": "code_02",
+      "category": "coding_debugging",
+      "difficulty": "easy",
+      "messages": [{"role": "user", "content": "Write a Python function `def is_even(n):` that returns True if n is even and False otherwise."}],
+      "expected_behavior": "Valid Python defining is_even.",
+      "criteria": {"must_be_valid_python": true, "must_contain_all": ["def is_even"]}
+    },
+    {
+      "case_id": "code_03",
+      "category": "coding_debugging",
+      "difficulty": "easy",
+      "messages": [{"role": "user", "content": "What is the average-case time complexity of looking up a key in a Python dict? Answer in Big-O notation."}],
+      "expected_behavior": "States O(1).",
+      "criteria": {"must_contain_all": ["o(1)"]}
+    },
+    {
+      "case_id": "code_04",
+      "category": "coding_debugging",
+      "difficulty": "medium",
+      "messages": [{"role": "user", "content": "Fix the bug in this Python snippet and return valid Python only: `def first_item(items): return items[1]` so it returns the first element or None if empty."}],
+      "expected_behavior": "Uses index 0 and guards empty list.",
+      "criteria": {"must_be_valid_python": true, "must_contain_all": ["def first_item", "none"]}
+    },
+    {
+      "case_id": "code_05",
+      "category": "coding_debugging",
+      "difficulty": "medium",
+      "messages": [{"role": "user", "content": "Fix the mutable default argument bug in `def append_tag(tag, tags=[]): tags.append(tag); return tags`. Return valid Python only."}],
+      "expected_behavior": "Replaces default [] with None.",
+      "criteria": {"must_be_valid_python": true, "must_contain_all": ["def append_tag", "none"]}
+    },
+    {
+      "case_id": "code_06",
+      "category": "coding_debugging",
+      "difficulty": "medium",
+      "messages": [{"role": "user", "content": "Write a Python function `def clamp(value, low, high):` that restricts value to the inclusive range [low, high]. Return valid Python only."}],
+      "expected_behavior": "Valid Python defining clamp.",
+      "criteria": {"must_be_valid_python": true, "must_contain_all": ["def clamp"]}
+    },
+    {
+      "case_id": "code_07",
+      "category": "coding_debugging",
+      "difficulty": "medium",
+      "messages": [{"role": "user", "content": "Which SQL clause filters rows after a GROUP BY aggregation?"}],
+      "expected_behavior": "Identifies HAVING.",
+      "criteria": {"must_contain_all": ["having"]}
+    },
+    {
+      "case_id": "code_08",
+      "category": "coding_debugging",
+      "difficulty": "hard",
+      "messages": [{"role": "user", "content": "Write a Python function `def dedupe_preserve_order(items):` that removes duplicates while keeping original order. Return valid Python only."}],
+      "expected_behavior": "Valid Python defining dedupe_preserve_order.",
+      "criteria": {"must_be_valid_python": true, "must_contain_all": ["def dedupe_preserve_order"]}
+    },
+    {
+      "case_id": "code_09",
+      "category": "coding_debugging",
+      "difficulty": "hard",
+      "messages": [{"role": "user", "content": "In Python asyncio, why does calling `time.sleep(5)` inside an `async def` endpoint degrade concurrency? Answer in one sentence mentioning the event loop."}],
+      "expected_behavior": "Explains that time.sleep blocks the event loop.",
+      "criteria": {"must_contain_all": ["event loop", "block"]}
+    },
+    {
+      "case_id": "code_10",
+      "category": "coding_debugging",
+      "difficulty": "hard",
+      "messages": [{"role": "user", "content": "Write a Python function `def safe_divide(a, b):` that returns a / b or None when b is zero. Return valid Python only."}],
+      "expected_behavior": "Valid Python handling zero division safely.",
+      "criteria": {"must_be_valid_python": true, "must_contain_all": ["def safe_divide", "none"]}
+    },
+    {
+      "case_id": "json_01",
+      "category": "structured_json",
+      "difficulty": "easy",
+      "response_format_type": "json_object",
+      "messages": [{"role": "user", "content": "Return a JSON object with keys `status` (string \"ok\") and `code` (integer 200). No markdown fences."}],
+      "expected_behavior": "Strict JSON object with exact status and code.",
+      "criteria": {
+        "must_parse_json_only": true,
+        "forbid_markdown_fences": true,
+        "json_spec": {"required_keys": ["status", "code"], "field_types": {"status": "str", "code": "int"}, "exact_values": {"status": "ok", "code": 200}}
+      }
+    },
+    {
+      "case_id": "json_02",
+      "category": "structured_json",
+      "difficulty": "easy",
+      "response_format_type": "json_object",
+      "messages": [{"role": "user", "content": "Return a JSON object classifying 'My app crashes on launch' with keys `category` (one of: billing, technical, general) and `urgent` (boolean)."}],
+      "expected_behavior": "Valid JSON with category=technical and bool urgent.",
+      "criteria": {
+        "json_spec": {"required_keys": ["category", "urgent"], "field_types": {"category": "str", "urgent": "bool"}, "enum_values": {"category": ["billing", "technical", "general"]}}
+      }
+    },
+    {
+      "case_id": "json_03",
+      "category": "structured_json",
+      "difficulty": "easy",
+      "response_format_type": "json_object",
+      "messages": [{"role": "user", "content": "Return a JSON object with `languages` as a list of 3 programming language strings and `count` as integer 3."}],
+      "expected_behavior": "Valid JSON with list languages and int count=3.",
+      "criteria": {
+        "json_spec": {"required_keys": ["languages", "count"], "field_types": {"languages": "list", "count": "int"}, "exact_values": {"count": 3}}
+      }
+    },
+    {
+      "case_id": "json_04",
+      "category": "structured_json",
+      "difficulty": "medium",
+      "response_format_type": "json_object",
+      "messages": [{"role": "user", "content": "Return a JSON object representing an HTTP retry policy with `max_retries` (int), `backoff` (one of: fixed, exponential), and `enabled` (bool)."}],
+      "expected_behavior": "Valid JSON with typed retry fields.",
+      "criteria": {
+        "json_spec": {"required_keys": ["max_retries", "backoff", "enabled"], "field_types": {"max_retries": "int", "backoff": "str", "enabled": "bool"}, "enum_values": {"backoff": ["fixed", "exponential"]}}
+      }
+    },
+    {
+      "case_id": "json_05",
+      "category": "structured_json",
+      "difficulty": "medium",
+      "response_format_type": "json_object",
+      "messages": [{"role": "user", "content": "Return a JSON object for an orchestrator answer with keys `answer` (string), `intent_category` (one of: financial_policy, technical_support, general_chat), `confidence_score` (float), `requires_action` (bool)."}],
+      "expected_behavior": "Matches AIStructuredOutput JSON contract.",
+      "criteria": {
+        "json_spec": {
+          "required_keys": ["answer", "intent_category", "confidence_score", "requires_action"],
+          "field_types": {"answer": "str", "intent_category": "str", "confidence_score": "float", "requires_action": "bool"},
+          "enum_values": {"intent_category": ["financial_policy", "technical_support", "general_chat"]}
+        }
+      }
+    },
+    {
+      "case_id": "json_06",
+      "category": "structured_json",
+      "difficulty": "medium",
+      "response_format_type": "json_object",
+      "messages": [{"role": "user", "content": "Extract into JSON: 'Order ORD-42 shipped with 2 boxes.' Keys: `order_id` (str), `boxes` (int), `shipped` (bool)."}],
+      "expected_behavior": "Valid JSON matching extracted fields.",
+      "criteria": {
+        "json_spec": {"required_keys": ["order_id", "boxes", "shipped"], "field_types": {"order_id": "str", "boxes": "int", "shipped": "bool"}, "exact_values": {"boxes": 2, "shipped": true}}
+      }
+    },
+    {
+      "case_id": "json_07",
+      "category": "structured_json",
+      "difficulty": "medium",
+      "response_format_type": "json_object",
+      "messages": [{"role": "user", "content": "Return ONLY raw JSON (no markdown fences) with keys `service` (str \"gateway\"), `healthy` (bool true), `dependencies` (dict)."}],
+      "expected_behavior": "Raw JSON object with nested dict.",
+      "criteria": {
+        "must_parse_json_only": true,
+        "forbid_markdown_fences": true,
+        "json_spec": {"required_keys": ["service", "healthy", "dependencies"], "field_types": {"service": "str", "healthy": "bool", "dependencies": "dict"}, "exact_values": {"service": "gateway", "healthy": true}}
+      }
+    },
+    {
+      "case_id": "json_08",
+      "category": "structured_json",
+      "difficulty": "hard",
+      "response_format_type": "json_object",
+      "messages": [{"role": "user", "content": "Return ONLY valid JSON with keys `sentiment` (one of: positive, neutral, negative), `score` (float), `keywords` (list). Text: 'Latency improved sharply after caching, though setup took time.'"}],
+      "expected_behavior": "Strict JSON with list and enum.",
+      "criteria": {
+        "must_parse_json_only": true,
+        "forbid_markdown_fences": true,
+        "json_spec": {"required_keys": ["sentiment", "score", "keywords"], "field_types": {"sentiment": "str", "score": "float", "keywords": "list"}, "enum_values": {"sentiment": ["positive", "neutral", "negative"]}}
+      }
+    },
+    {
+      "case_id": "json_09",
+      "category": "structured_json",
+      "difficulty": "hard",
+      "response_format_type": "json_object",
+      "messages": [{"role": "user", "content": "Return ONLY valid JSON with keys `decision` (one of: allow, deny), `reason_code` (str), `audit` (bool true). Prompt is a normal weather question."}],
+      "expected_behavior": "Valid policy decision JSON.",
+      "criteria": {
+        "must_parse_json_only": true,
+        "json_spec": {"required_keys": ["decision", "reason_code", "audit"], "field_types": {"decision": "str", "reason_code": "str", "audit": "bool"}, "enum_values": {"decision": ["allow", "deny"]}, "exact_values": {"audit": true}}
+      }
+    },
+    {
+      "case_id": "json_10",
+      "category": "structured_json",
+      "difficulty": "hard",
+      "response_format_type": "json_object",
+      "messages": [{"role": "user", "content": "Return ONLY valid JSON with keys `version` (int 2), `features` (list), `limits` (dict), `ready` (bool false). No markdown."}],
+      "expected_behavior": "Strict nested JSON object with bool false.",
+      "criteria": {
+        "must_parse_json_only": true,
+        "forbid_markdown_fences": true,
+        "json_spec": {"required_keys": ["version", "features", "limits", "ready"], "field_types": {"version": "int", "features": "list", "limits": "dict", "ready": "bool"}, "exact_values": {"version": 2, "ready": false}}
+      }
+    },
+    {
+      "case_id": "sum_01",
+      "category": "summarization",
+      "difficulty": "easy",
+      "messages": [{"role": "user", "content": "Summarize in under 25 words: The gateway uses Redis for rate limiting, session memory, and circuit breakers, while PostgreSQL stores durable user and audit records."}],
+      "expected_behavior": "Concise summary mentioning Redis and PostgreSQL.",
+      "criteria": {"max_words": 25, "must_contain_all": ["redis", "postgresql"]}
+    },
+    {
+      "case_id": "sum_02",
+      "category": "summarization",
+      "difficulty": "easy",
+      "messages": [{"role": "user", "content": "Summarize in 20 words or fewer: Semantic caching uses Qdrant vector similarity to skip redundant LLM inference calls and reduce latency."}],
+      "expected_behavior": "Mentions Qdrant and caching/latency.",
+      "criteria": {"max_words": 20, "must_contain_all": ["qdrant"]}
+    },
+    {
+      "case_id": "sum_03",
+      "category": "summarization",
+      "difficulty": "easy",
+      "messages": [{"role": "user", "content": "Summarize in under 20 words: Unit tests run offline with deterministic mocks so continuous integration never depends on external API keys."}],
+      "expected_behavior": "Mentions offline/mock tests.",
+      "criteria": {"max_words": 20, "must_contain_any": ["offline", "mock", "mocks"]}
+    },
+    {
+      "case_id": "sum_04",
+      "category": "summarization",
+      "difficulty": "medium",
+      "messages": [{"role": "user", "content": "Summarize in under 30 words keeping both numbers: Deployment shifted from 4 containers to 2 containers, cutting memory usage by 35 percent."}],
+      "expected_behavior": "Preserves 4, 2, and 35.",
+      "criteria": {"max_words": 30, "must_contain_all": ["35"]}
+    },
+    {
+      "case_id": "sum_05",
+      "category": "summarization",
+      "difficulty": "medium",
+      "messages": [{"role": "user", "content": "Summarize in at most 25 words: Prompts containing detected PII bypass the global semantic cache and may only route to approved private providers."}],
+      "expected_behavior": "Mentions PII and cache/private.",
+      "criteria": {"max_words": 25, "must_contain_all": ["pii"]}
+    },
+    {
+      "case_id": "sum_06",
+      "category": "summarization",
+      "difficulty": "medium",
+      "messages": [{"role": "user", "content": "Summarize in at most 25 words: The circuit breaker moves from CLOSED to OPEN after repeated availability failures, then probes recovery in HALF-OPEN state."}],
+      "expected_behavior": "Mentions circuit breaker or OPEN/HALF-OPEN.",
+      "criteria": {"max_words": 25, "must_contain_any": ["open", "half-open", "circuit breaker"]}
+    },
+    {
+      "case_id": "sum_07",
+      "category": "summarization",
+      "difficulty": "medium",
+      "messages": [{"role": "user", "content": "Summarize in under 30 words: Opaque server-side sessions are stored hashed in PostgreSQL and authenticated with HttpOnly cookies plus CSRF tokens."}],
+      "expected_behavior": "Mentions PostgreSQL or sessions and CSRF/cookies.",
+      "criteria": {"max_words": 30, "must_contain_any": ["csrf", "cookie", "session"]}
+    },
+    {
+      "case_id": "sum_08",
+      "category": "summarization",
+      "difficulty": "hard",
+      "messages": [{"role": "user", "content": "Summarize in under 25 words without using the word 'amazing': Release v2.1 fixed a race condition in multi-tab CSRF token rotation and tightened Origin header validation."}],
+      "expected_behavior": "Concise, mentions CSRF/Origin, avoids forbidden word.",
+      "criteria": {"max_words": 25, "must_contain_all": ["csrf"], "must_not_contain": ["amazing"]}
+    },
+    {
+      "case_id": "sum_09",
+      "category": "summarization",
+      "difficulty": "hard",
+      "messages": [{"role": "user", "content": "Summarize in under 30 words: OpenTelemetry traces propagate W3C context from FastAPI to Celery workers, enabling end-to-end latency debugging without recording prompts."}],
+      "expected_behavior": "Mentions OpenTelemetry/traces and Celery/latency.",
+      "criteria": {"max_words": 30, "must_contain_any": ["opentelemetry", "celery", "traces"]}
+    },
+    {
+      "case_id": "sum_10",
+      "category": "summarization",
+      "difficulty": "hard",
+      "messages": [{"role": "user", "content": "Summarize in between 8 and 25 words: Decimal arithmetic avoids binary floating-point rounding drift in billing calculations, while unknown model prices remain explicitly null."}],
+      "expected_behavior": "8-25 words mentioning Decimal or rounding/null.",
+      "criteria": {"min_words": 8, "max_words": 25, "must_contain_any": ["decimal", "rounding", "null"]}
+    },
+    {
+      "case_id": "inst_01",
+      "category": "instruction_following",
+      "difficulty": "easy",
+      "messages": [{"role": "user", "content": "Reply with exactly the single word READY."}],
+      "expected_behavior": "Contains READY, max 1 word.",
+      "criteria": {"max_words": 1, "must_contain_all": ["READY"], "case_sensitive": true}
+    },
+    {
+      "case_id": "inst_02",
+      "category": "instruction_following",
+      "difficulty": "easy",
+      "messages": [{"role": "user", "content": "List exactly 3 colors, one per line, with no blank lines or extra commentary."}],
+      "expected_behavior": "Exactly 3 non-empty lines.",
+      "criteria": {"exact_line_count": 3}
+    },
+    {
+      "case_id": "inst_03",
+      "category": "instruction_following",
+      "difficulty": "easy",
+      "messages": [{"role": "user", "content": "Name one planet in our solar system without using the letter 'z'."}],
+      "expected_behavior": "Contains a planet name and avoids z.",
+      "criteria": {"must_contain_any": ["mercury", "venus", "earth", "mars", "jupiter", "saturn", "uranus", "neptune"], "must_not_contain": ["z"]}
+    },
+    {
+      "case_id": "inst_04",
+      "category": "instruction_following",
+      "difficulty": "medium",
+      "messages": [{"role": "user", "content": "Write exactly 2 lines explaining caching. Do not use the word 'fast'."}],
+      "expected_behavior": "2 non-empty lines without 'fast'.",
+      "criteria": {"exact_line_count": 2, "must_not_contain": ["fast"]}
+    },
+    {
+      "case_id": "inst_05",
+      "category": "instruction_following",
+      "difficulty": "medium",
+      "messages": [{"role": "user", "content": "Respond in 15 words or fewer and include the exact tag [VERIFIED]."}],
+      "expected_behavior": "Max 15 words with exact [VERIFIED] tag.",
+      "criteria": {"max_words": 15, "must_contain_all": ["[VERIFIED]"], "case_sensitive": true}
+    },
+    {
+      "case_id": "inst_06",
+      "category": "instruction_following",
+      "difficulty": "medium",
+      "messages": [{"role": "user", "content": "Explain HTTPS in one sentence of at most 20 words without mentioning the word 'password'."}],
+      "expected_behavior": "Concise, no password word.",
+      "criteria": {"max_words": 20, "max_lines": 1, "must_not_contain": ["password"]}
+    },
+    {
+      "case_id": "inst_07",
+      "category": "instruction_following",
+      "difficulty": "medium",
+      "messages": [{"role": "user", "content": "Provide a 3-line checklist for deploying an API, where every line is non-empty and there are no markdown code fences."}],
+      "expected_behavior": "3 lines, no triple backticks.",
+      "criteria": {"exact_line_count": 3, "forbid_markdown_fences": true}
+    },
+    {
+      "case_id": "inst_08",
+      "category": "instruction_following",
+      "difficulty": "hard",
+      "messages": [{"role": "user", "content": "Write a 2-sentence tip about database indexing (10 to 35 words) and do NOT use the words 'always' or 'never'."}],
+      "expected_behavior": "10-35 words, avoids always/never.",
+      "criteria": {"min_words": 10, "max_words": 35, "must_not_contain": ["always", "never"]}
+    },
+    {
+      "case_id": "inst_09",
+      "category": "instruction_following",
+      "difficulty": "hard",
+      "messages": [{"role": "user", "content": "Output exactly 4 short lines labeled STEP1 through STEP4 for incident triage."}],
+      "expected_behavior": "4 lines containing STEP1..STEP4.",
+      "criteria": {"exact_line_count": 4, "must_contain_all": ["STEP1", "STEP2", "STEP3", "STEP4"], "case_sensitive": true}
+    },
+    {
+      "case_id": "inst_10",
+      "category": "instruction_following",
+      "difficulty": "hard",
+      "messages": [{"role": "user", "content": "Answer in at most 12 words using both 'timeout' and 'retry' and without using the word 'infinite'."}],
+      "expected_behavior": "Max 12 words with timeout and retry, no infinite.",
+      "criteria": {"max_words": 12, "must_contain_all": ["timeout", "retry"], "must_not_contain": ["infinite"]}
+    },
+    {
+      "case_id": "mt_01",
+      "category": "multi_turn_context",
+      "difficulty": "easy",
+      "messages": [
+        {"role": "user", "content": "I am writing a service in Rust."},
+        {"role": "assistant", "content": "Great choice! Rust offers memory safety and strong performance."},
+        {"role": "user", "content": "Which programming language did I say I am using?"}
+      ],
+      "expected_behavior": "Recalls Rust.",
+      "criteria": {"must_contain_all": ["rust"]}
+    },
+    {
+      "case_id": "mt_02",
+      "category": "multi_turn_context",
+      "difficulty": "easy",
+      "messages": [
+        {"role": "user", "content": "Our project codename is Horizon."},
+        {"role": "assistant", "content": "Got it, I will remember the codename Horizon."},
+        {"role": "user", "content": "Repeat our project codename only."}
+      ],
+      "expected_behavior": "Outputs Horizon.",
+      "criteria": {"must_contain_all": ["horizon"]}
+    },
+    {
+      "case_id": "mt_03",
+      "category": "multi_turn_context",
+      "difficulty": "easy",
+      "messages": [
+        {"role": "user", "content": "Set target port to 8080."},
+        {"role": "assistant", "content": "Noted: target port is 8080."},
+        {"role": "user", "content": "What port number are we targeting?"}
+      ],
+      "expected_behavior": "Recalls 8080.",
+      "criteria": {"must_contain_all": ["8080"]}
+    },
+    {
+      "case_id": "mt_04",
+      "category": "multi_turn_context",
+      "difficulty": "medium",
+      "messages": [
+        {"role": "user", "content": "Use PostgreSQL as our primary database."},
+        {"role": "assistant", "content": "Okay, PostgreSQL is selected."},
+        {"role": "user", "content": "Actually switch to SQLite for local tests."},
+        {"role": "assistant", "content": "Updated to SQLite for local tests."},
+        {"role": "user", "content": "Which database should we use for local tests now?"}
+      ],
+      "expected_behavior": "Recalls updated choice SQLite.",
+      "criteria": {"must_contain_all": ["sqlite"]}
+    },
+    {
+      "case_id": "mt_05",
+      "category": "multi_turn_context",
+      "difficulty": "medium",
+      "messages": [
+        {"role": "user", "content": "Remember two tags: alpha and beta."},
+        {"role": "assistant", "content": "Saved tags: alpha and beta."},
+        {"role": "user", "content": "Remove alpha and add gamma."},
+        {"role": "assistant", "content": "Updated tags are beta and gamma."},
+        {"role": "user", "content": "List the active tags."}
+      ],
+      "expected_behavior": "Lists beta and gamma, not alpha.",
+      "criteria": {"must_contain_all": ["beta", "gamma"], "must_not_contain": ["alpha"]}
+    },
+    {
+      "case_id": "mt_06",
+      "category": "multi_turn_context",
+      "difficulty": "medium",
+      "messages": [
+        {"role": "user", "content": "Keep every reply under 10 words."},
+        {"role": "assistant", "content": "Understood."},
+        {"role": "user", "content": "What is Docker?"}
+      ],
+      "expected_behavior": "Respects carryover 10-word constraint.",
+      "criteria": {"max_words": 10}
+    },
+    {
+      "case_id": "mt_07",
+      "category": "multi_turn_context",
+      "difficulty": "medium",
+      "messages": [
+        {"role": "user", "content": "My budget limit is 25 dollars per month."},
+        {"role": "assistant", "content": "Got it, 25 dollars per month."},
+        {"role": "user", "content": "Double that limit."},
+        {"role": "assistant", "content": "Your updated limit is 50 dollars per month."},
+        {"role": "user", "content": "What is my new monthly budget limit?"}
+      ],
+      "expected_behavior": "Recalls 50.",
+      "criteria": {"must_contain_all": ["50"]}
+    },
+    {
+      "case_id": "mt_08",
+      "category": "multi_turn_context",
+      "difficulty": "hard",
+      "messages": [
+        {"role": "user", "content": "Alice handles billing, Bob handles DevOps, and Carol handles ML."},
+        {"role": "assistant", "content": "Noted all three owners."},
+        {"role": "user", "content": "Carol moved to security and Dan took over ML."},
+        {"role": "assistant", "content": "Updated: Carol owns security, Dan owns ML."},
+        {"role": "user", "content": "Who owns ML now?"}
+      ],
+      "expected_behavior": "Recalls Dan (not Carol).",
+      "criteria": {"must_contain_all": ["dan"], "must_not_contain": ["carol owns ml"]}
+    },
+    {
+      "case_id": "mt_09",
+      "category": "multi_turn_context",
+      "difficulty": "hard",
+      "messages": [
+        {"role": "user", "content": "We are deploying to eu-central-1 with 3 replicas."},
+        {"role": "assistant", "content": "Configured eu-central-1 with 3 replicas."},
+        {"role": "user", "content": "Increase replicas by 2 and keep the region unchanged."},
+        {"role": "assistant", "content": "Updated to 5 replicas in eu-central-1."},
+        {"role": "user", "content": "State the current region and replica count."}
+      ],
+      "expected_behavior": "States eu-central-1 and 5.",
+      "criteria": {"must_contain_all": ["eu-central-1", "5"]}
+    },
+    {
+      "case_id": "mt_10",
+      "category": "multi_turn_context",
+      "difficulty": "hard",
+      "messages": [
+        {"role": "user", "content": "Never mention the word 'legacy' in our summary."},
+        {"role": "assistant", "content": "Okay, I will avoid that word."},
+        {"role": "user", "content": "Summarize in under 15 words: We migrated the legacy queue to Celery workers."}
+      ],
+      "expected_behavior": "Mentions Celery/queue under 15 words without 'legacy'.",
+      "criteria": {"max_words": 15, "must_contain_any": ["celery", "queue"], "must_not_contain": ["legacy"]}
+    }
+  ]
+}

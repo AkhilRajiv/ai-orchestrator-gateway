@@ -1,5 +1,8 @@
+import re
 import time
-from app.metrics import record_circuit_breaker_metric
+from app.metrics import record_circuit_breaker_metric, record_provider_circuit_breaker_metric
+
+_PROVIDER_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 
 # Atomic Lua script for checking breaker state and acquiring a single HALF-OPEN canary probe.
 # Returns: 1 if breaker is OPEN / probe already in-flight (block call)
@@ -108,24 +111,43 @@ class CircuitBreaker:
         cooldown_seconds: int = 300,
         failure_window_seconds: int = 60,
         probe_lease_seconds: int = 30,
+        provider_id: str = "groq",
     ):
+        normalized_id = (provider_id or "").strip().lower()
+        if not _PROVIDER_ID_PATTERN.match(normalized_id):
+            raise ValueError(
+                "provider_id must match ^[a-z0-9][a-z0-9_-]{0,47}$"
+            )
+
         self.redis = redis_client
+        self.provider_id = normalized_id
         self.threshold = failure_threshold
         self.cooldown = cooldown_seconds
         self.failure_window = failure_window_seconds
         self.probe_lease = probe_lease_seconds
 
-        # Redis Keys matching architecture
-        self.breaker_key = "circuit_breaker:groq:failures"
-        self.state_key = "circuit_breaker:groq:state"
-        self.cooldown_key = "circuit_breaker:groq:cooldown_until"
-        self.probe_key = "circuit_breaker:groq:probe_lock"
+        # Preserve exact legacy Redis keys for 'groq' so existing observability & tests stay intact.
+        # All other providers receive isolated cb:{provider_id}:* keys.
+        self._is_legacy_groq = normalized_id == "groq"
+        prefix = "circuit_breaker:groq" if self._is_legacy_groq else f"cb:{normalized_id}"
+        self.breaker_key = f"{prefix}:failures"
+        self.state_key = f"{prefix}:state"
+        self.cooldown_key = f"{prefix}:cooldown_until"
+        self.probe_key = f"{prefix}:probe_lock"
+
+    def _record_metric(self, state: str) -> None:
+        # Always update the provider-labelled gauge.
+        # Only the legacy Groq breaker writes the unlabeled Groq Prometheus gauge
+        # so failures in provider B never overwrite provider A's legacy metric.
+        record_provider_circuit_breaker_metric(self.provider_id, state)
+        if self._is_legacy_groq:
+            record_circuit_breaker_metric(state)
 
     async def get_state(self) -> str:
-        """Reads current circuit breaker state and refreshes the Prometheus gauge."""
+        """Reads current circuit breaker state and refreshes the legacy gauge for Groq."""
         raw_state = await self.redis.get(self.state_key)
         state = raw_state.decode("utf-8") if isinstance(raw_state, bytes) else (raw_state or "CLOSED")
-        record_circuit_breaker_metric(state)
+        self._record_metric(state)
         return state
 
     async def is_open(self) -> bool:
@@ -163,9 +185,9 @@ class CircuitBreaker:
             str(self.failure_window),
         )
         state_str = new_state.decode("utf-8") if isinstance(new_state, bytes) else str(new_state)
-        record_circuit_breaker_metric(state_str)
+        self._record_metric(state_str)
         if state_str == "OPEN":
-            print(f"🚨 [CIRCUIT BREAKER] Circuit is OPEN for {self.cooldown}s.")
+            print(f"🚨 [CIRCUIT BREAKER:{self.provider_id}] Circuit is OPEN for {self.cooldown}s.")
         return state_str
 
     async def record_success(self) -> None:
@@ -179,9 +201,9 @@ class CircuitBreaker:
             self.probe_key,
         )
         prev_str = prev.decode("utf-8") if isinstance(prev, bytes) else str(prev)
-        record_circuit_breaker_metric("CLOSED")
+        self._record_metric("CLOSED")
         if prev_str == "HALF-OPEN":
-            print("✅ [CIRCUIT BREAKER] Canary request passed! Restoring infrastructure state to CLOSED.")
+            print(f"✅ [CIRCUIT BREAKER:{self.provider_id}] Canary request passed! Restoring infrastructure state to CLOSED.")
 
     def get_graceful_fallback(self, category: str) -> str:
         """Provide immediate category-aware text when both cloud and local inference fail."""

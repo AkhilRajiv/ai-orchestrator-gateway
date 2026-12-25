@@ -53,6 +53,39 @@ PII_DETECTIONS_COUNTER = Counter(
     ["pii_type"],
 )
 
+# Phase 3.4: Low-cardinality provider-labelled Prometheus metrics (alongside legacy metrics).
+PROVIDER_REQUEST_COUNTER = Counter(
+    "orchestrator_provider_requests_total",
+    "Total LLM provider calls by provider, model, and outcome.",
+    ["provider", "model", "outcome"],
+)
+PROVIDER_ERROR_COUNTER = Counter(
+    "orchestrator_provider_errors_total",
+    "Total normalized LLM provider errors by provider and error code.",
+    ["provider", "error_code"],
+)
+PROVIDER_LATENCY_HISTOGRAM = Histogram(
+    "orchestrator_provider_latency_seconds",
+    "Individual LLM provider call latency in seconds.",
+    ["provider", "model"],
+    buckets=(0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0),
+)
+PROVIDER_TOKENS_COUNTER = Counter(
+    "orchestrator_provider_tokens_total",
+    "LLM token usage by provider, model, token type, and estimation flag.",
+    ["provider", "model", "token_type", "estimated"],
+)
+PROVIDER_COST_USD_COUNTER = Counter(
+    "orchestrator_provider_cost_usd_total",
+    "Estimated LLM spend in USD (recorded ONLY when pricing is known; never fabricated).",
+    ["provider", "model"],
+)
+PROVIDER_BREAKER_STATE_GAUGE = Gauge(
+    "orchestrator_provider_circuit_breaker_state",
+    "Per-provider circuit breaker state (0=CLOSED, 1=HALF-OPEN, 2=OPEN).",
+    ["provider"],
+)
+
 PROCESS_START_TIME = time.time()
 CIRCUIT_BREAKER_STATE_CODES = {
     "CLOSED": 0,
@@ -74,14 +107,27 @@ _GROQ_RUNTIME_STATUS: Dict[str, Any] = {
 }
 
 
+# Per-provider last-observed runtime status (zero polling, never logs secrets).
+_PROVIDER_STATUS_LOCK = threading.Lock()
+_PROVIDER_RUNTIME_STATUS: Dict[str, Dict[str, Any]] = {}
+
+
 def record_groq_runtime_status(status: str, detail: str) -> None:
     """Records the outcome of an actual Groq request (never logs secrets)."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    safe_detail = detail[:200]
     with _GROQ_STATUS_LOCK:
         _GROQ_RUNTIME_STATUS.update({
             "status": status,
-            "detail": detail[:200],
-            "last_checked_at": datetime.now(timezone.utc).isoformat(),
+            "detail": safe_detail,
+            "last_checked_at": now_iso,
         })
+    with _PROVIDER_STATUS_LOCK:
+        _PROVIDER_RUNTIME_STATUS["groq"] = {
+            "status": status,
+            "detail": safe_detail,
+            "last_checked_at": now_iso,
+        }
 
 
 def get_groq_runtime_status() -> Dict[str, Any]:
@@ -97,12 +143,105 @@ def reset_groq_runtime_status() -> None:
             "detail": "No live Groq completion attempted yet in this process.",
             "last_checked_at": None,
         })
+    with _PROVIDER_STATUS_LOCK:
+        _PROVIDER_RUNTIME_STATUS.pop("groq", None)
+
+
+def record_provider_runtime_status(provider_id: str, status: str, detail: str) -> None:
+    """Records last observed non-secret runtime outcome for any provider."""
+    pid = (provider_id or "unknown").strip().lower()
+    if pid == "groq":
+        record_groq_runtime_status(status, detail)
+        return
+    with _PROVIDER_STATUS_LOCK:
+        _PROVIDER_RUNTIME_STATUS[pid] = {
+            "status": status,
+            "detail": (detail or "")[:200],
+            "last_checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+
+def get_provider_runtime_status(provider_id: str) -> Dict[str, Any]:
+    pid = (provider_id or "unknown").strip().lower()
+    with _PROVIDER_STATUS_LOCK:
+        entry = _PROVIDER_RUNTIME_STATUS.get(pid)
+    if entry is not None:
+        return dict(entry)
+    return {
+        "status": "unverified",
+        "detail": f"No live completion attempted yet for '{pid}' in this process.",
+        "last_checked_at": None,
+    }
+
+
+def get_all_provider_runtime_statuses() -> Dict[str, Dict[str, Any]]:
+    with _PROVIDER_STATUS_LOCK:
+        return {pid: dict(info) for pid, info in _PROVIDER_RUNTIME_STATUS.items()}
+
+
+def reset_provider_runtime_statuses() -> None:
+    """Test helper to clear all per-provider runtime statuses (including Groq)."""
+    with _PROVIDER_STATUS_LOCK:
+        _PROVIDER_RUNTIME_STATUS.clear()
+    reset_groq_runtime_status()
 
 
 def record_circuit_breaker_metric(state: str) -> int:
     code = CIRCUIT_BREAKER_STATE_CODES.get(state, 0)
     CIRCUIT_BREAKER_STATE_GAUGE.set(code)
+    PROVIDER_BREAKER_STATE_GAUGE.labels(provider="groq").set(code)
     return code
+
+
+def record_provider_circuit_breaker_metric(provider_id: str, state: str) -> int:
+    """Records labelled breaker state; mirrors to legacy unlabeled gauge ONLY for 'groq'."""
+    pid = (provider_id or "unknown").strip().lower()
+    code = CIRCUIT_BREAKER_STATE_CODES.get(state, 0)
+    PROVIDER_BREAKER_STATE_GAUGE.labels(provider=pid).set(code)
+    if pid == "groq":
+        CIRCUIT_BREAKER_STATE_GAUGE.set(code)
+    return code
+
+
+def record_provider_inference_metrics(
+    *,
+    provider_id: str,
+    model: str,
+    outcome: str,
+    latency_seconds: float,
+    usage: Any = None,
+    error_code: str | None = None,
+) -> None:
+    """Records low-cardinality provider metrics without fabricating missing costs."""
+    pid = (provider_id or "unknown").strip().lower()
+    mod = (model or "unknown").strip()[:96]
+    safe_latency = max(0.0, float(latency_seconds))
+    PROVIDER_REQUEST_COUNTER.labels(provider=pid, model=mod, outcome=outcome).inc()
+    PROVIDER_LATENCY_HISTOGRAM.labels(provider=pid, model=mod).observe(safe_latency)
+    if error_code:
+        PROVIDER_ERROR_COUNTER.labels(provider=pid, error_code=str(error_code)).inc()
+    if usage is not None:
+        est_flag = "true" if bool(getattr(usage, "estimated", False)) else "false"
+        prompt_t = int(getattr(usage, "prompt_tokens", 0) or 0)
+        comp_t = int(getattr(usage, "completion_tokens", 0) or 0)
+        cached_t = int(getattr(usage, "cached_tokens", 0) or 0)
+        if prompt_t > 0:
+            PROVIDER_TOKENS_COUNTER.labels(
+                provider=pid, model=mod, token_type="prompt", estimated=est_flag
+            ).inc(prompt_t)
+        if comp_t > 0:
+            PROVIDER_TOKENS_COUNTER.labels(
+                provider=pid, model=mod, token_type="completion", estimated=est_flag
+            ).inc(comp_t)
+        if cached_t > 0:
+            PROVIDER_TOKENS_COUNTER.labels(
+                provider=pid, model=mod, token_type="cached", estimated=est_flag
+            ).inc(cached_t)
+        est_cost = getattr(usage, "estimated_cost_usd", None)
+        if est_cost is not None:
+            cost_float = float(est_cost)
+            if cost_float > 0.0:
+                PROVIDER_COST_USD_COUNTER.labels(provider=pid, model=mod).inc(cost_float)
 
 
 def record_chat_metrics(
@@ -156,8 +295,10 @@ def clear_recent_traces() -> None:
 def _bucket_source_group(source: str) -> str:
     if source.startswith("local_rtx_4050"):
         return "local_gpu"
-    if source.startswith("groq_cloud"):
+    if source.startswith("groq_cloud") or source.startswith("provider:groq"):
         return "groq_cloud"
+    if source.startswith("provider:"):
+        return "cloud_provider"
     if source == "qdrant_semantic_cache":
         return "semantic_cache"
     if source in ("input_guardrail", "output_guardrail_blocked"):
@@ -198,6 +339,13 @@ def read_prometheus_metrics() -> Dict[str, Any]:
     gpu_saturation = 0.0
     dlq_size = 0.0
     breaker_code = 0.0
+    prov_requests: Dict[str, Dict[str, int]] = {}
+    prov_errors: Dict[str, Dict[str, int]] = {}
+    prov_tokens: Dict[str, Dict[str, int]] = {}
+    prov_cost_usd: Dict[str, Dict[str, float]] = {}
+    prov_latency_sum: Dict[str, float] = {}
+    prov_latency_count: Dict[str, float] = {}
+    prov_breaker_codes: Dict[str, int] = {}
 
     for metric in REGISTRY.collect():
         if metric.name == "orchestrator_requests":
@@ -258,6 +406,57 @@ def read_prometheus_metrics() -> Dict[str, Any]:
             for s in metric.samples:
                 breaker_code = float(s.value)
 
+        elif metric.name == "orchestrator_provider_requests":
+            for s in metric.samples:
+                if s.name != "orchestrator_provider_requests_total":
+                    continue
+                pid = s.labels.get("provider", "unknown")
+                outcome = s.labels.get("outcome", "unknown")
+                bucket = prov_requests.setdefault(pid, {})
+                bucket[outcome] = bucket.get(outcome, 0) + int(round(s.value))
+
+        elif metric.name == "orchestrator_provider_errors":
+            for s in metric.samples:
+                if s.name != "orchestrator_provider_errors_total":
+                    continue
+                pid = s.labels.get("provider", "unknown")
+                code = s.labels.get("error_code", "unknown")
+                bucket = prov_errors.setdefault(pid, {})
+                bucket[code] = bucket.get(code, 0) + int(round(s.value))
+
+        elif metric.name == "orchestrator_provider_tokens":
+            for s in metric.samples:
+                if s.name != "orchestrator_provider_tokens_total":
+                    continue
+                pid = s.labels.get("provider", "unknown")
+                ttype = s.labels.get("token_type", "unknown")
+                est = s.labels.get("estimated", "false")
+                key = f"{ttype}_estimated" if est == "true" else ttype
+                bucket = prov_tokens.setdefault(pid, {})
+                bucket[key] = bucket.get(key, 0) + int(round(s.value))
+
+        elif metric.name == "orchestrator_provider_cost_usd":
+            for s in metric.samples:
+                if s.name != "orchestrator_provider_cost_usd_total":
+                    continue
+                pid = s.labels.get("provider", "unknown")
+                mod = s.labels.get("model", "unknown")
+                bucket = prov_cost_usd.setdefault(pid, {})
+                bucket[mod] = round(bucket.get(mod, 0.0) + float(s.value), 8)
+
+        elif metric.name == "orchestrator_provider_latency_seconds":
+            for s in metric.samples:
+                pid = s.labels.get("provider", "unknown")
+                if s.name == "orchestrator_provider_latency_seconds_sum":
+                    prov_latency_sum[pid] = prov_latency_sum.get(pid, 0.0) + s.value
+                elif s.name == "orchestrator_provider_latency_seconds_count":
+                    prov_latency_count[pid] = prov_latency_count.get(pid, 0.0) + s.value
+
+        elif metric.name == "orchestrator_provider_circuit_breaker_state":
+            for s in metric.samples:
+                pid = s.labels.get("provider", "unknown")
+                prov_breaker_codes[pid] = int(round(s.value))
+
     uptime_seconds = max(0.001, time.time() - PROCESS_START_TIME)
     avg_latency_ms = round((latency_sum / latency_count) * 1000.0, 2) if latency_count > 0 else 0.0
     latency_by_source_ms = {
@@ -276,6 +475,15 @@ def read_prometheus_metrics() -> Dict[str, Any]:
     recent_avg_ms = (
         round(sum(t["latency_ms"] for t in recent) / len(recent), 2) if recent else 0.0
     )
+    provider_latency_avg_ms = {
+        pid: round((prov_latency_sum[pid] / cnt) * 1000.0, 2)
+        for pid, cnt in prov_latency_count.items()
+        if cnt > 0
+    }
+    provider_breaker_states = {
+        pid: code_to_state.get(code, "UNKNOWN")
+        for pid, code in prov_breaker_codes.items()
+    }
 
     return {
         "uptime_seconds": round(uptime_seconds, 2),
@@ -316,6 +524,15 @@ def read_prometheus_metrics() -> Dict[str, Any]:
         "circuit_breaker": {
             "state": code_to_state.get(int(round(breaker_code)), "UNKNOWN"),
             "state_code": int(round(breaker_code)),
+        },
+        "providers": {
+            "requests": prov_requests,
+            "errors": prov_errors,
+            "tokens": prov_tokens,
+            "cost_usd": prov_cost_usd,
+            "latency_avg_ms": provider_latency_avg_ms,
+            "circuit_breaker_states": provider_breaker_states,
+            "runtime_status": get_all_provider_runtime_statuses(),
         },
         "dlq_size": int(round(dlq_size)),
         "pii_detections_by_type": pii_detections,

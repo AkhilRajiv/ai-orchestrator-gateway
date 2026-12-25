@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 import hmac
 from typing import Any, Dict, Optional
@@ -10,8 +11,10 @@ from app.database import audit_store
 from app.metrics import (
     DLQ_SIZE_GAUGE,
     get_groq_runtime_status,
+    get_provider_runtime_status,
     read_prometheus_metrics,
     record_circuit_breaker_metric,
+    record_provider_circuit_breaker_metric,
 )
 from app.tracing import get_tracing_status
 
@@ -178,9 +181,29 @@ def _check_qdrant() -> Dict[str, Any]:
         return {"status": "disconnected", "url": settings.QDRANT_URL, "detail": str(exc)[:160]}
 
 
+async def _read_provider_breaker_states(model_router: Any) -> Dict[str, str]:
+    redis_client = _deps["redis_client"]
+    registry = getattr(model_router, "provider_registry", None)
+    if registry is None or redis_client is None:
+        return {}
+    states: Dict[str, str] = {}
+    for pid in registry.list_provider_ids():
+        if pid == "local_qwen":
+            continue
+        key = "circuit_breaker:groq:state" if pid == "groq" else f"cb:{pid}:state"
+        try:
+            raw = await redis_client.get(key)
+            state = raw.decode("utf-8") if isinstance(raw, bytes) else (raw or "CLOSED")
+            states[pid] = state
+            record_provider_circuit_breaker_metric(pid, state)
+        except Exception:
+            states[pid] = "UNKNOWN"
+    return states
+
+
 async def _build_health_report() -> Dict[str, Any]:
     redis_info = await _read_live_redis_state()
-    qdrant_info = _check_qdrant()
+    qdrant_info = await asyncio.to_thread(_check_qdrant)
     prom_info = await _check_prometheus_server()
     pg_info = audit_store.get_status()
     otel_info = get_tracing_status()
@@ -188,6 +211,20 @@ async def _build_health_report() -> Dict[str, Any]:
     local_llm = _deps["local_llm"]
     gpu_sem = _deps["gpu_semaphore"]
     model_router = _deps["model_router"]
+
+    registry = getattr(model_router, "provider_registry", None)
+    breaker_states = await _read_provider_breaker_states(model_router)
+    registered_providers: list[Dict[str, Any]] = []
+    if registry is not None:
+        for entry in registry.describe_providers():
+            pid = entry["provider_id"]
+            runtime = get_provider_runtime_status(pid)
+            registered_providers.append({
+                "provider_id": pid,
+                "provider_type": entry["provider_type"],
+                "runtime_status": runtime["status"],
+                "circuit_breaker_state": breaker_states.get(pid, "N/A" if pid == "local_qwen" else "CLOSED"),
+            })
 
     groq_configured = bool(getattr(model_router, "groq_client", None))
     breaker_state = redis_info.get("breaker_state") or "UNKNOWN"
@@ -246,6 +283,10 @@ async def _build_health_report() -> Dict[str, Any]:
                 "model_status": groq_model_status,
                 "circuit_breaker_state": breaker_state,
                 "detail": groq_detail,
+            },
+            "providers": {
+                "registered_count": len(registered_providers),
+                "registered": registered_providers,
             },
             "prometheus": prom_info,
             "postgres": pg_info,

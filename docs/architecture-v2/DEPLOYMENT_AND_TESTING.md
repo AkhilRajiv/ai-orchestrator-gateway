@@ -111,3 +111,94 @@ Phase 1 starts **only after** Phase 0B sign-off.
 - [ ] All 65 existing backend tests pass + new Phase 1 tests cover lazy DI, `APP_ENV=production` fail-closed config validation, and async DB pool connectivity.
 - [ ] Frontend `tsc -b`, `eslint`, and `vite build` remain green (`exit 0`).
 - [ ] GitHub Actions CI passes on a clean Linux runner.
+
+---
+
+## 6. Local Staging Bring-Up Procedure (Phase 4.2)
+
+> **Safety note:** Inspect existing containers and image tags (`docker images`) before starting Compose against persistent volumes (`./qdrant_data`, `./redis_data`, `./grafana_data`, `./postgres_data`). Never run `docker compose down -v` or destructive cleanup commands against existing data.
+
+### Required Operator Configuration (supply via `.env` or secret environment — never commit)
+
+- **Core / Security (required when `APP_ENV=staging` or `production`):**
+  - `APP_ENV=staging`
+  - `ALLOW_LEGACY_UNAUTH_CHAT=false`
+  - `SESSION_COOKIE_SECURE=true` (when served over HTTPS; use `development` or explicit HTTP local testing only on loopback)
+  - `CSRF_SECRET_KEY` (random secret, ≥ 32 chars)
+  - `ADMIN_API_KEY` (protects `/api/v1/dlq` and `/api/v1/observability/*`)
+  - `CORS_ALLOWED_ORIGINS` (explicit comma-separated origins, e.g. `http://localhost:8080`, never `*`)
+- **PostgreSQL (required for V2 auth, API keys, sessions & durable usage):**
+  - `POSTGRES_ENABLED=true`
+  - `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`
+  - `DATABASE_URL` (`postgresql+psycopg://<user>:<password>@postgres:5432/<db>` inside Compose)
+- **Optional Provider Configuration (CPU-only gateway boots cleanly without keys):**
+  - `GROQ_API_KEY` (optional; resolved strictly via allowlisted env ref)
+  - `GROQ_BASE_URL` (default `https://api.groq.com/openai/v1`)
+  - `GROQ_MODEL`, `DEFAULT_PROVIDER_ORDER`, `DEFAULT_PROVIDER_MODEL`
+  - `ZDR_APPROVED_PROVIDERS` (explicitly leave empty unless a provider's ZDR status is verified)
+  - `ALLOWED_PRIVATE_PROVIDER_HOSTS`, `ALLOW_HTTP_LOCAL_PROVIDERS=false`
+- **Optional Observability / Embeddings:**
+  - `EMBEDDING_MODE=disabled` (CPU default) or `local_minilm` (when cache already exists)
+  - `METRICS_REQUIRE_AUTH=true` + `METRICS_AUTH_TOKEN` (if `/metrics` is scraped externally)
+  - `GRAFANA_ADMIN_USER`, `GRAFANA_ADMIN_PASSWORD`
+
+### Startup Sequence
+
+1. **Start infrastructure (including optional PostgreSQL + monitoring):**
+   ```bash
+   docker compose -f docker-compose.yml --profile postgres up -d
+   ```
+   Wait for containers to report healthy (`redis:6379`, `qdrant:6333`, `postgres:5432`, `prometheus:9090`, `grafana:3000`, `alertmanager:9093`).
+2. **Apply V2 Alembic migrations (first run or schema updates; preserves legacy tables):**
+   ```bash
+   alembic upgrade head
+   ```
+3. **Bootstrap the initial platform administrator (fresh DB only; refuses re-runs):**
+   ```bash
+   python -m app.cli bootstrap-admin --email admin@example.com --display-name "Platform Admin"
+   ```
+4. **Start application overlay (CPU-only backend, Celery worker, Nginx frontend console):**
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.app.yml --profile postgres up -d --build
+   ```
+   *(For local dev without Dockerizing the app, run FastAPI with `uvicorn app.main:app --port 8000` from the `D:` venv and Vite with `npm run dev` inside `ai-orchestrator-console/`.)*
+
+### Expected Health Checks & Endpoints
+
+| Component | Endpoint / URL | Expected Healthy Response |
+| :--- | :--- | :--- |
+| Backend liveness | `GET http://127.0.0.1:8000/health/live` | `200 {"status": "alive", ...}` |
+| Backend readiness | `GET http://127.0.0.1:8000/health/ready` | `200 {"status": "ready", ...}` (checks Postgres if enabled, Redis, Qdrant if enabled) |
+| Frontend console | `http://localhost:8080` (Docker) or `http://localhost:5173` (Vite dev) | Console renders cleanly |
+| Auth session | `GET http://127.0.0.1:8000/api/v1/auth/me` | `401` when unauthenticated; `200` with session cookie + `csrf_token` |
+| Models API | `GET http://127.0.0.1:8000/v1/models` | `401` unauthenticated; `200 {"object": "list", "data": [...]}` when authenticated |
+| Chat Completions API | `POST http://127.0.0.1:8000/v1/chat/completions` | Non-streaming JSON or SSE ending in `data: [DONE]` |
+| Prometheus | `http://127.0.0.1:9090/-/ready` | `200 Prometheus Server is Ready.` |
+| Grafana | `http://127.0.0.1:3000/api/health` | `200 {"database": "ok", ...}` |
+| Alertmanager | `http://127.0.0.1:9093/-/ready` | `200 OK` |
+
+### Safe Shutdown Procedure (Preserves All Volumes & Data)
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.app.yml --profile postgres stop
+# Or stop only app containers while keeping infra running:
+docker compose -f docker-compose.yml -f docker-compose.app.yml stop backend celery-worker frontend
+```
+Never add `-v` unless you explicitly intend to destroy persistent data.
+
+---
+
+## 7. Manual Browser End-to-End Verification Checklist (Not Yet Executed Live)
+
+Execute against a running PostgreSQL-backed staging or local V2 instance with at least one configured provider (or `MockProvider`):
+
+1. **Login & Logout (`/login` → `/dashboard` → Sign Out):** Verify invalid password shows `401` error; valid credentials redirect to `/dashboard`, set `HttpOnly` cookie, keep zero tokens in `localStorage`/`sessionStorage`; Sign Out revokes server session and redirects to `/login`.
+2. **Protected Dashboard (`/dashboard`):** Confirm unauthenticated navigation redirects to `/login`; authenticated view shows real workspace name/role/scopes, live model count, live API-key counts, and gateway health (or explicit access notice without fake charts).
+3. **Available Model Listing (`/playground` & `GET /v1/models`):** Confirm model dropdown lists only registered models with their `privacy_tier`; empty/error states show clear message and Retry works.
+4. **API-Key Creation & Revocation (`/keys`):** Create a scoped key (`chat:invoke`, `models:read`); confirm plaintext key displays **once**, Copy works, Dismiss clears it permanently from UI; reload shows only `key_prefix`; Revoke disables the key and subsequent `Authorization: Bearer <revoked>` returns `401`.
+5. **Non-Streaming Chat (`/playground`, `Stream SSE` unchecked):** Send a prompt; verify assistant reply renders and `x_gateway` metadata + `usage` populate (`N/A` shown for unknown cost/TTFT, never fabricated `0`).
+6. **Streaming Chat (`/playground`, `Stream SSE` checked):** Send a prompt; verify incremental tokens appear live and finish cleanly with `latency_ms` / `ttft_ms` metadata.
+7. **Stream Cancellation (`/playground`):** Start a streaming prompt and click **Stop**; verify stream halts cleanly, shows cancellation state, leaves UI usable, and does not treat partial text as completed.
+8. **Session Expiration:** Revoke the active session (or clear cookie server-side) and trigger a mutation/request on `/keys` or `/playground`; verify `401` clears in-memory CSRF and redirects to `/login` with the session-expired banner.
+9. **Tenant Isolation:** Sign in as User A (create conversation/cache/key) and User B (different tenant); verify User B cannot see User A's keys, cannot reuse User A's cache hits, and spoofed `tenant_id` in API requests is ignored.
+10. **Unavailable Provider / Privacy Block Handling:** Disable all providers (or send synthetic PII with `ZDR_APPROVED_PROVIDERS` empty / `privacy_mode="local_only"` without a local worker); verify `/v1/chat/completions` returns safe `503` or `422` OpenAI error envelope with zero secret leakage and UI renders the error cleanly without hanging.

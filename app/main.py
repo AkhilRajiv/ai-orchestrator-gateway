@@ -2,12 +2,14 @@ import os
 from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 
+
 # --- 0. FORCE SYSTEM ENVIRONMENT LOCK ---
 # Must happen before any other imports so Hugging Face / PyTorch respect the D: drive rule
 load_dotenv()
-os.environ.setdefault("HF_HOME", r"D:\projects\ai-orchestrator\hf_cache")
-os.environ.setdefault("TORCH_HOME", r"D:\projects\ai-orchestrator\hf_cache\torch")
-print(f"🔒 Gateway Storage Lock: Routing all AI models to: {os.environ.get('HF_HOME')}")
+if os.name == "nt":
+    os.environ.setdefault("HF_HOME", r"D:\projects\ai-orchestrator\hf_cache")
+    os.environ.setdefault("TORCH_HOME", r"D:\projects\ai-orchestrator\hf_cache\torch")
+    print(f"🔒 Gateway Storage Lock: Routing all AI models to: {os.environ.get('HF_HOME')}")
 
 import asyncio
 import hmac
@@ -38,6 +40,12 @@ from app.observability import (
     configure_observability_dependencies,
     router as observability_router,
 )
+from app.openai_api import (
+    configure_openai_dependencies,
+    router as openai_router,
+)
+from app.providers.factory import populate_default_registry
+from app.providers.registry import ProviderRegistry
 from app.router import HybridRouter
 from app.schemas import ChatRequest, ChatResponse
 from app.tasks import audit_and_cache_response
@@ -65,13 +73,15 @@ RATE_LIMIT_EXEMPT_PATHS = frozenset({
 redis_client = redis.from_url(settings.REDIS_URL, decode_responses=True)
 
 # --- 1. BOOT OPTIONAL LOCAL INFERENCE (disabled by default for CPU-only/cloud gateway) ---
+# Providers are registered LAZILY in lifespan startup (zero network/adapter creation on import).
 local_llm = None
 if settings.LOCAL_INFERENCE_ENABLED:
     from app.local_ml import LocalInferenceEngine
 
     print("\n⏳ Gateway Starting: Loading AI Model into local inference device...")
     local_llm = LocalInferenceEngine()
-model_router = HybridRouter(local_llm, redis_client)
+provider_registry = ProviderRegistry()
+model_router = HybridRouter(local_llm, redis_client, provider_registry=provider_registry)
 
 # --- 2. VRAM CONCURRENCY LOCK (single-flight default = 1 for RTX 4050) ---
 gpu_semaphore = asyncio.Semaphore(settings.SEMAPHORE_LIMIT)
@@ -91,6 +101,45 @@ configure_dlq_dependencies(
 configure_auth_dependencies(redis_client=redis_client)
 
 background_tasks: set[asyncio.Task] = set()
+
+
+def _classify_prompt_sync(safe_prompt: str) -> tuple[dict, list[float] | None]:
+    """Runs intent classification (and lazy local embedding) off the asyncio event loop."""
+    if hasattr(classifier, "classify_with_embedding"):
+        return classifier.classify_with_embedding(safe_prompt)
+    intent_data = classifier.classify(safe_prompt)
+    embedding = classifier.model.encode([safe_prompt])[0].tolist()
+    return intent_data, embedding
+
+
+configure_openai_dependencies(
+    redis_client=redis_client,
+    vector_cache=vector_cache,
+    model_router=model_router,
+    audit_task=audit_and_cache_response,
+    classify_fn=_classify_prompt_sync,
+)
+
+
+def _search_cache_sync(
+    *,
+    prompt_embedding: list[float],
+    threshold: float,
+    tenant_id: str | None = None,
+    user_id: str | None = None,
+):
+    """Runs Qdrant collection init/verification + search off the asyncio event loop."""
+    if tenant_id is not None:
+        return vector_cache.search_cache(
+            query_embedding=prompt_embedding,
+            threshold=threshold,
+            tenant_id=tenant_id,
+            user_id=user_id,
+        )
+    return vector_cache.search_cache(
+        query_embedding=prompt_embedding,
+        threshold=threshold,
+    )
 
 
 async def _dlq_metrics_heartbeat() -> None:
@@ -114,6 +163,8 @@ async def _dlq_metrics_heartbeat() -> None:
 async def lifespan(_app: FastAPI):
     # Optional PostgreSQL schema initialization (silently skipped when disabled)
     audit_store.init_schema()
+    # Lazily populate configured LLM providers (zero network calls, validated URLs/env refs)
+    populate_default_registry(provider_registry, local_llm=local_llm)
     task = asyncio.create_task(_dlq_metrics_heartbeat())
     background_tasks.add(task)
     task.add_done_callback(background_tasks.discard)
@@ -124,6 +175,10 @@ async def lifespan(_app: FastAPI):
         try:
             await task
         except asyncio.CancelledError:
+            pass
+        try:
+            await provider_registry.close_all()
+        except Exception:
             pass
         try:
             await redis_client.aclose()
@@ -159,6 +214,7 @@ async def _safe_unhandled_exception_handler(request: Request, _exc: Exception):
 app.include_router(auth_router)
 app.include_router(observability_router)
 app.include_router(dlq_router)
+app.include_router(openai_router)
 
 Instrumentator().instrument(app).expose(app)
 
@@ -356,6 +412,7 @@ async def gateway_defense_middleware(request: Request, call_next):
         should_rate_limit = (
             request.method != "OPTIONS"
             and path not in RATE_LIMIT_EXEMPT_PATHS
+            and not path.startswith("/v1/")
             and not path.startswith(f"{settings.API_V1_STR}/auth")
             and not path.startswith(f"{settings.API_V1_STR}/observability")
             and not path.startswith(f"{settings.API_V1_STR}/dlq")
@@ -466,6 +523,11 @@ async def health_readiness_probe():
                 "required": False,
                 "device": getattr(local_llm, "device", "disabled") if local_llm is not None else "disabled",
             },
+            "providers": {
+                "registered_count": len(provider_registry),
+                "registered_ids": provider_registry.list_provider_ids(),
+                "required": False,
+            },
         },
     }
     return JSONResponse(status_code=200 if is_ready else 503, content=payload)
@@ -558,11 +620,10 @@ async def chat_endpoint(request: ChatRequest, fast_req: Request):
         pii_span.set_attribute("privacy.pii_types", pii_types)
 
     with start_span("nlp.intent_classification") as intent_span:
-        if hasattr(classifier, "classify_with_embedding"):
-            intent_data, prompt_embedding = classifier.classify_with_embedding(safe_prompt)
-        else:
-            intent_data = classifier.classify(safe_prompt)
-            prompt_embedding = classifier.model.encode([safe_prompt])[0].tolist()
+        # Offload CPU-bound embedding inference & lazy model load off the FastAPI event loop.
+        intent_data, prompt_embedding = await asyncio.to_thread(
+            _classify_prompt_sync, safe_prompt
+        )
         canonical_intent = normalize_intent_category(intent_data.get("category"))
         is_followup = bool(intent_data.get("is_followup", False))
         is_ambiguous = bool(intent_data.get("is_ambiguous", False))
@@ -594,18 +655,13 @@ async def chat_endpoint(request: ChatRequest, fast_req: Request):
         cache_lookup_failed = False
         try:
             with start_span("cache.qdrant_lookup") as cache_span:
-                if tenant_ctx is not None:
-                    cached_result = vector_cache.search_cache(
-                        query_embedding=prompt_embedding,
-                        threshold=settings.NEAR_MISS_THRESHOLD,
-                        tenant_id=str(tenant_ctx.tenant_id),
-                        user_id=str(tenant_ctx.user_id),
-                    )
-                else:
-                    cached_result = vector_cache.search_cache(
-                        query_embedding=prompt_embedding,
-                        threshold=settings.NEAR_MISS_THRESHOLD,
-                    )
+                cached_result = await asyncio.to_thread(
+                    _search_cache_sync,
+                    prompt_embedding=prompt_embedding,
+                    threshold=settings.NEAR_MISS_THRESHOLD,
+                    tenant_id=str(tenant_ctx.tenant_id) if tenant_ctx is not None else None,
+                    user_id=str(tenant_ctx.user_id) if tenant_ctx is not None else None,
+                )
                 cache_span.set_attribute("cache.found", bool(cached_result))
                 if cached_result:
                     cache_span.set_attribute("cache.score", float(cached_result["score"]))
@@ -706,8 +762,8 @@ async def chat_endpoint(request: ChatRequest, fast_req: Request):
             )
         )
 
-        # Controlled fallback from local inference failure — never cache or save to memory
-        if execution_source == "fallback_local_error":
+        # Controlled fallback from local inference or provider routing failure — never cache or save to memory
+        if execution_source in ("fallback_local_error", "fallback_no_eligible_provider"):
             fallback_data = guardrail.enforce_json_schema(raw_ai_text)
             meta = build_chat_metadata(
                 source=execution_source,
@@ -779,7 +835,8 @@ async def chat_endpoint(request: ChatRequest, fast_req: Request):
             if tenant_ctx is not None:
                 audit_kwargs["tenant_id"] = str(tenant_ctx.tenant_id)
                 audit_kwargs["user_id"] = str(tenant_ctx.user_id)
-            audit_and_cache_response.delay(
+            await asyncio.to_thread(
+                audit_and_cache_response.delay,
                 prompt=safe_prompt,
                 prompt_embedding=prompt_embedding,
                 response=structured_data.answer,

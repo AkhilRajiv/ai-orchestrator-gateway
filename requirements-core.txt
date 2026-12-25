@@ -13,11 +13,10 @@ httpx==0.28.1
 requests==2.34.2
 numpy==2.4.6
 
-# Cache, queue, broker & cloud client (optional at runtime)
+# Cache, queue & broker (LLM providers use httpx OpenAI-compatible adapter; zero vendor SDKs)
 redis==8.0.0
 celery==5.6.3
 qdrant-client==1.18.0
-groq==1.4.0
 
 # Authoritative PostgreSQL async stack & Alembic migrations (Phase 1.2)
 SQLAlchemy>=2.0.36,<3.0

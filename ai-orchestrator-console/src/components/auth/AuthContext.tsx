@@ -5,6 +5,7 @@ import {
   loginWithPassword,
   logoutSession,
   setCsrfToken,
+  setOnUnauthorized,
   type AuthUser,
 } from "@/lib/auth";
 
@@ -12,6 +13,8 @@ interface AuthContextValue {
   user: AuthUser | null;
   loading: boolean;
   authUnavailable: boolean;
+  sessionExpired: boolean;
+  clearSessionExpired: () => void;
   refreshSession: () => Promise<void>;
   login: (email: string, password: string) => Promise<void>;
   registerWithInvite: (payload: {
@@ -29,12 +32,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [loading, setLoading] = useState(true);
   const [authUnavailable, setAuthUnavailable] = useState(false);
+  const [sessionExpired, setSessionExpired] = useState(false);
+
+  const clearSessionExpired = useCallback(() => {
+    setSessionExpired(false);
+  }, []);
+
+  useEffect(() => {
+    setOnUnauthorized(() => {
+      setUser(null);
+      setSessionExpired(true);
+    });
+    return () => {
+      setOnUnauthorized(null);
+    };
+  }, []);
 
   const refreshSession = useCallback(async () => {
     try {
       const current = await fetchCurrentSession();
       setUser(current);
       setAuthUnavailable(false);
+      if (current) {
+        setSessionExpired(false);
+      }
     } catch {
       // Backend offline or PostgreSQL auth store not yet enabled in local dev
       setUser(null);
@@ -70,6 +91,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const authed = await loginWithPassword(email, password);
     setUser(authed);
     setAuthUnavailable(false);
+    setSessionExpired(false);
   }, []);
 
   const registerWithInvite = useCallback(
@@ -77,6 +99,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const authed = await apiAcceptInvite(payload);
       setUser(authed);
       setAuthUnavailable(false);
+      setSessionExpired(false);
     },
     []
   );
@@ -87,12 +110,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       setCsrfToken(null);
       setUser(null);
+      setSessionExpired(false);
     }
   }, []);
 
   return (
     <AuthContext.Provider
-      value={{ user, loading, authUnavailable, refreshSession, login, registerWithInvite, logout }}
+      value={{
+        user,
+        loading,
+        authUnavailable,
+        sessionExpired,
+        clearSessionExpired,
+        refreshSession,
+        login,
+        registerWithInvite,
+        logout,
+      }}
     >
       {children}
     </AuthContext.Provider>

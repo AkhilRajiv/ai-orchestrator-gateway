@@ -248,11 +248,21 @@ class RuleBasedIntentClassifier:
 class IntentClassifier:
     mode = "local_minilm"
 
-    def __init__(self):
-        from sentence_transformers import SentenceTransformer
+    def __init__(self, embedder=None):
+        from app.embeddings import EmbeddingError, create_embedding_provider
 
-        # Reuse cached all-MiniLM-L6-v2 on CPU (HF_HOME points to D: drive)
-        self.model = SentenceTransformer("all-MiniLM-L6-v2", device="cpu")
+        if embedder is not None:
+            self.embedder = embedder
+        else:
+            # Respect settings.EMBEDDING_MODE instead of forcing local_minilm.
+            self.embedder = create_embedding_provider()
+        if not getattr(self.embedder, "is_available", False):
+            raise EmbeddingError(
+                "IntentClassifier requires an available EmbeddingProvider "
+                f"(current mode: '{getattr(self.embedder, 'provider_id', 'unknown')}'). "
+                "Use get_classifier() or RuleBasedIntentClassifier when embeddings are disabled."
+            )
+        self.mode = self.embedder.provider_id
 
         # Natural-language exemplar sentences per category dramatically improve cosine
         # separation over single keyword-bag strings without adding a second LLM call.
@@ -301,20 +311,28 @@ class IntentClassifier:
         self.category_names = list(self.categories.keys())
         self.category_embeddings: dict[str, np.ndarray] = {}
         for name in self.category_names:
-            raw = self.model.encode(self.categories[name]["exemplars"])
+            raw = self._encode_batch(self.categories[name]["exemplars"])
             self.category_embeddings[name] = _l2_normalize(raw)
 
+    def _encode_batch(self, texts: list[str]) -> np.ndarray:
+        vectors = self.embedder.encode_sync(texts)
+        return np.asarray(vectors, dtype=np.float32)
+
     def _embed_single(self, prompt: str) -> np.ndarray:
-        vec = self.model.encode([prompt])[0]
+        vec = self._encode_batch([prompt])[0]
         return _l2_normalize(vec)
 
-    def classify_with_embedding(self, prompt: str) -> Tuple[dict, list[float]]:
+    def classify_with_embedding(self, prompt: str) -> Tuple[dict, list[float] | None]:
         """
-        Embeds the prompt ONCE, classifies via multi-prototype cosine similarity
-        (max + top-2 blend) with margin-based ambiguity detection, and returns
-        both the classification dict and the raw embedding list for Qdrant cache.
+        Embeds the prompt ONCE via the injected EmbeddingProvider, classifies via
+        multi-prototype cosine similarity (max + top-2 blend) with margin-based ambiguity
+        detection, and falls back to RuleBasedIntentClassifier if embedding inference fails.
         """
-        raw_vec = np.asarray(self.model.encode([prompt])[0], dtype=np.float32)
+        try:
+            raw_vec = self._encode_batch([prompt])[0]
+        except Exception as exc:
+            print(f"⚠️ [NLP] Embedding inference failed ({exc}); falling back to rule-based classifier.")
+            return RuleBasedIntentClassifier().classify_with_embedding(prompt)
         norm_vec = _l2_normalize(raw_vec)
 
         scores: dict[str, float] = {}
@@ -385,11 +403,15 @@ def get_classifier(mode: str | None = None):
 
     if resolved_mode == "local_minilm":
         try:
-            _classifier_instance = IntentClassifier()
+            _classifier_instance = IntentClassifier(
+                embedder=__import__("app.embeddings", fromlist=["create_embedding_provider"]).create_embedding_provider("local_minilm")
+            )
             _classifier_mode = "local_minilm"
             return _classifier_instance
         except Exception as exc:
             print(f"⚠️ [NLP] local_minilm unavailable ({exc}); falling back to rule-based classifier.")
+            # Do NOT pin the fallback under _classifier_mode='local_minilm' so recovery can retry.
+            return RuleBasedIntentClassifier()
 
     _classifier_instance = RuleBasedIntentClassifier()
     _classifier_mode = resolved_mode

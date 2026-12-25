@@ -18,7 +18,17 @@ class Settings(BaseSettings):
     # Stage 4 & 7: Fallback & Cloud AI Config (optional — gateway boots with zero provider keys)
     GROQ_API_KEY: str = ""
     GROQ_MODEL: str = "llama-3.1-8b-instant"  # Override in .env if account uses a newer model
+    GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
     GROQ_TIMEOUT_SECONDS: float = 15.0
+
+    # Phase 3.4: Provider-independent orchestration configuration (CPU-first defaults)
+    DEFAULT_PROVIDER_ORDER: str = ""  # Comma-separated provider IDs; empty = deterministic registered order
+    DEFAULT_PROVIDER_MODEL: str = ""  # Optional override; defaults per provider when blank
+    ZDR_APPROVED_PROVIDERS: str = ""  # Comma-separated provider IDs explicitly approved for PII when zdr_verified
+    ALLOW_HTTP_LOCAL_PROVIDERS: bool = False
+    ALLOWED_PRIVATE_PROVIDER_HOSTS: str = ""  # Comma-separated host:port allowlist entries
+    PROVIDER_MAX_RETRIES: int = 0
+    PROVIDER_DEFAULT_MAX_TOKENS: int = 512
 
     # Optional Admin API Key (when set, protects /api/v1/dlq endpoints via X-API-Key header)
     ADMIN_API_KEY: str = ""
@@ -29,6 +39,8 @@ class Settings(BaseSettings):
 
     # Optional Embedding & Local Inference Modes (CPU-only safe defaults; zero downloads on import)
     EMBEDDING_MODE: str = "disabled"  # disabled | local_minilm | openai_compatible
+    EMBEDDING_MODEL: str = "all-MiniLM-L6-v2"
+    EMBEDDING_DIMENSION: int = 384
     LOCAL_INFERENCE_ENABLED: bool = False
 
     # Stage 4: Concurrency & Local Inference Tuning (RTX 4050 6GB VRAM)
@@ -43,8 +55,11 @@ class Settings(BaseSettings):
     INTENT_DRIFT_HIGH_THRESHOLD: float = 0.28
     INTENT_DRIFT_MODERATE_THRESHOLD: float = 0.40
 
-    # Stage 3: Vector Cache Config
+    # Stage 3: Vector Cache Config (versioned collections never touch legacy orchestrator_cache)
     QDRANT_URL: str = "http://localhost:6333"
+    QDRANT_CACHE_PREFIX: str = "aog_cache"
+    QDRANT_CACHE_SCHEMA_VERSION: int = 1
+    QDRANT_LEGACY_COLLECTION: str = "orchestrator_cache"
     CACHE_SIMILARITY_THRESHOLD: float = 0.90
     NEAR_MISS_THRESHOLD: float = 0.75
 
@@ -152,8 +167,16 @@ class Settings(BaseSettings):
             raise ValueError("LOCAL_TEMPERATURE must be between 0.0 and 2.0")
         if self.GROQ_TIMEOUT_SECONDS <= 0:
             raise ValueError("GROQ_TIMEOUT_SECONDS must be > 0")
+        if self.PROVIDER_MAX_RETRIES < 0 or self.PROVIDER_MAX_RETRIES > 5:
+            raise ValueError("PROVIDER_MAX_RETRIES must be between 0 and 5")
+        if self.PROVIDER_DEFAULT_MAX_TOKENS < 16 or self.PROVIDER_DEFAULT_MAX_TOKENS > 65_536:
+            raise ValueError("PROVIDER_DEFAULT_MAX_TOKENS must be between 16 and 65536")
         if not (0.0 <= self.NEAR_MISS_THRESHOLD <= self.CACHE_SIMILARITY_THRESHOLD <= 1.0):
             raise ValueError("Require 0.0 <= NEAR_MISS_THRESHOLD <= CACHE_SIMILARITY_THRESHOLD <= 1.0")
+        if self.EMBEDDING_DIMENSION < 1:
+            raise ValueError("EMBEDDING_DIMENSION must be >= 1")
+        if self.QDRANT_CACHE_SCHEMA_VERSION < 1:
+            raise ValueError("QDRANT_CACHE_SCHEMA_VERSION must be >= 1")
         if not (0.0 <= self.INTENT_DRIFT_HIGH_THRESHOLD <= self.INTENT_DRIFT_MODERATE_THRESHOLD <= 1.0):
             raise ValueError("Require 0.0 <= INTENT_DRIFT_HIGH_THRESHOLD <= INTENT_DRIFT_MODERATE_THRESHOLD <= 1.0")
         if not (0.0 <= self.ROUTER_CLOUD_CONFIDENCE_THRESHOLD <= 1.0):

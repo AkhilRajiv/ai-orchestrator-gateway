@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { KeyRound, Loader2, LogIn, ShieldCheck } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -8,7 +8,10 @@ import { useAuth } from "@/components/auth/AuthContext";
 
 export default function LoginPage() {
   const navigate = useNavigate();
-  const { login, registerWithInvite } = useAuth();
+  const location = useLocation();
+  const routeState = (location.state as { from?: string; expired?: boolean; authUnavailable?: boolean } | null) ?? null;
+  const redirectTo = routeState?.from && routeState.from !== "/login" ? routeState.from : "/dashboard";
+  const { login, registerWithInvite, clearSessionExpired } = useAuth();
   const [mode, setMode] = useState<"login" | "invite">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -32,7 +35,8 @@ export default function LoginPage() {
           password,
         });
       }
-      navigate("/account");
+      clearSessionExpired();
+      navigate(redirectTo, { replace: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Authentication failed.");
     } finally {
@@ -55,6 +59,22 @@ export default function LoginPage() {
           </p>
         </CardHeader>
         <CardContent className="pt-5">
+          {routeState?.expired && (
+            <div
+              role="status"
+              className="mb-4 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300"
+            >
+              Your session has expired. Please sign in again to continue.
+            </div>
+          )}
+          {routeState?.authUnavailable && (
+            <div
+              role="status"
+              className="mb-4 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-400"
+            >
+              Authentication backend is currently unavailable (PostgreSQL V2 store may be disabled in local dev).
+            </div>
+          )}
           <div className="mb-4 flex gap-2">
             <Button
               type="button"

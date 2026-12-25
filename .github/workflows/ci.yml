@@ -64,6 +64,9 @@ jobs:
               + glob.glob('app/*.py')
               + glob.glob('app/auth/*.py')
               + glob.glob('app/db/*.py')
+              + glob.glob('app/embeddings/*.py')
+              + glob.glob('app/providers/*.py')
+              + glob.glob('app/benchmark/*.py')
               + glob.glob('alembic/*.py')
               + glob.glob('alembic/versions/*.py')
               + glob.glob('tests/*.py')
@@ -76,6 +79,9 @@ jobs:
 
       - name: Run backend unit test suite
         run: python -m unittest discover -s tests -v
+
+      - name: Run offline benchmark smoke test (no network, no credentials)
+        run: python -m app.benchmark.cli --mode offline --limit 12
 
   postgres-migrations:
     name: PostgreSQL Alembic Migrations
@@ -174,7 +180,7 @@ jobs:
         run: python -m unittest tests/integration/test_phase2_live_pg.py -v
 
   frontend:
-    name: Frontend (TypeScript, ESLint, Build)
+    name: Frontend (TypeScript, ESLint, Tests, Build)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -198,6 +204,9 @@ jobs:
 
       - name: ESLint check
         run: npm run lint
+
+      - name: Run frontend unit & integration tests
+        run: npm test
 
       - name: Production Vite build
         run: npm run build
