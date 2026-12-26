@@ -7,19 +7,21 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from app.config import settings
 from app.database import audit_store
 from app.metrics import DLQ_SIZE_GAUGE
 
+_SAFE_DLQ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
 
 def verify_admin_access(x_api_key: Optional[str] = Header(default=None)) -> None:
     """
-    When ADMIN_API_KEY is configured, enforces constant-time X-API-Key authentication
-    on administrative DLQ endpoints. In staging/production, fails closed (503) if
-    ADMIN_API_KEY is unset. Disabled only in local development/test when empty.
+    Synchronous X-API-Key verifier (retained for backward compatibility).
+    When ADMIN_API_KEY is configured, enforces constant-time X-API-Key authentication.
+    In staging/production, fails closed (503) if ADMIN_API_KEY is unset.
     """
     expected = settings.ADMIN_API_KEY.strip()
     if not expected:
@@ -36,10 +38,98 @@ def verify_admin_access(x_api_key: Optional[str] = Header(default=None)) -> None
         )
 
 
+async def verify_dlq_access(
+    request: Request,
+    x_api_key: Optional[str] = Header(default=None),
+) -> None:
+    """Protects administrative DLQ endpoints with X-API-Key OR session RBAC + CSRF.
+
+    - Always validates credentials if ANY auth header/cookie is supplied (even in dev/test).
+    - In ``staging``/``production`` (or when ``DLQ_REQUIRE_AUTH=true``), fails closed and requires:
+      1. Constant-time ``X-API-Key`` matching ``ADMIN_API_KEY``, OR
+      2. Valid session cookie (enforcing Origin + CSRF on mutations) or Bearer API key
+         with ``Permission.PLATFORM_ADMIN`` (plus ``admin:write`` scope for API-key mutations).
+    - Only in ``development``/``test`` with ``DLQ_REQUIRE_AUTH=false``, ``ADMIN_API_KEY`` empty,
+      and no credentials supplied is local access permitted.
+    """
+    require_auth = bool(
+        settings.DLQ_REQUIRE_AUTH
+        or settings.APP_ENV in ("staging", "production")
+    )
+    expected_key = settings.ADMIN_API_KEY.strip()
+    is_mutation = request.method.upper() not in _SAFE_DLQ_METHODS
+
+    if x_api_key is not None:
+        if expected_key and hmac.compare_digest(x_api_key, expected_key):
+            return
+        raise HTTPException(
+            status_code=401,
+            detail="Missing or invalid X-API-Key for administrative DLQ endpoint.",
+        )
+
+    has_auth_cred = bool(
+        request.headers.get("authorization")
+        or request.cookies.get(settings.SESSION_COOKIE_NAME)
+    )
+    if has_auth_cred:
+        from app.auth.context import Permission, has_permission, has_scope
+        from app.auth.dependencies import resolve_request_auth
+        from app.db.session import get_session_factory
+
+        try:
+            factory = get_session_factory()
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Authentication store unavailable for DLQ access.",
+            ) from exc
+
+        async with factory() as db_sess:
+            resolved = await resolve_request_auth(request, db_sess)
+            if resolved is None:
+                raise HTTPException(status_code=401, detail="Authentication required.")
+            ctx = resolved[0]
+            if not has_permission(ctx, Permission.PLATFORM_ADMIN):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Platform administrator access required.",
+                )
+            if is_mutation and ctx.auth_type == "api_key" and not has_scope(ctx, "admin:write"):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Missing required scope: admin:write",
+                )
+        return
+
+    if not require_auth and not expected_key:
+        return
+
+    if expected_key:
+        raise HTTPException(
+            status_code=401,
+            detail="Platform administrator authentication required for administrative DLQ endpoint.",
+        )
+
+    # No ADMIN_API_KEY configured in staging/production: verify if auth store is usable, else 503.
+    from app.db.session import get_session_factory
+
+    try:
+        get_session_factory()
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Administrative DLQ access is disabled until ADMIN_API_KEY is configured.",
+        ) from exc
+    raise HTTPException(
+        status_code=401,
+        detail="Platform administrator authentication required for administrative DLQ endpoint.",
+    )
+
+
 router = APIRouter(
     prefix=f"{settings.API_V1_STR}/dlq",
     tags=["dlq"],
-    dependencies=[Depends(verify_admin_access)],
+    dependencies=[Depends(verify_dlq_access)],
 )
 
 _TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,80}$")
@@ -272,14 +362,15 @@ async def list_dlq_items(
     offset: int = Query(default=0, ge=0),
     category: Optional[str] = Query(default=None),
     status: Optional[str] = Query(default=None),
+    tenant_id: Optional[str] = Query(default=None, max_length=64),
     q: Optional[str] = Query(default=None, max_length=80),
 ):
-    """Returns paginated, PII-safe DLQ records directly from Redis."""
+    """Returns paginated, PII-safe DLQ records directly from Redis (platform-admin only)."""
     redis_client = _require_redis()
     try:
         raw_items = await redis_client.lrange(settings.DLQ_REDIS_KEY, 0, -1)
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"Unable to read DLQ from Redis: {exc}")
+    except Exception:
+        raise HTTPException(status_code=503, detail="Unable to read DLQ from Redis backend.")
 
     DLQ_SIZE_GAUGE.set(len(raw_items))
     records = [_parse_raw_record(raw) for raw in raw_items]
@@ -290,6 +381,9 @@ async def list_dlq_items(
     if status:
         st_l = status.strip().lower()
         records = [r for r in records if str(r.get("status", "")).lower() == st_l]
+    if tenant_id:
+        tid_l = tenant_id.strip().lower()
+        records = [r for r in records if str(r.get("tenant_id") or "").lower() == tid_l]
     if q:
         needle = q.strip().lower()
         # Search only non-PII metadata fields (never raw prompt text)
@@ -331,8 +425,8 @@ async def retry_dlq_item(task_id: str):
         lock_acquired = await redis_client.set(
             lock_key, "1", nx=True, ex=settings.DLQ_RETRY_LOCK_TTL_SECONDS
         )
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"Unable to acquire retry lock: {exc}")
+    except Exception:
+        raise HTTPException(status_code=503, detail="Unable to acquire DLQ retry lock.")
 
     if not lock_acquired:
         raise HTTPException(
@@ -398,14 +492,14 @@ async def retry_dlq_item(task_id: str):
             )
         except Exception as exc:
             record["status"] = "retry_failed"
-            record["last_error"] = f"Celery enqueue failed: {exc}"
+            record["last_error"] = f"Celery enqueue failed ({type(exc).__name__})"
             await redis_client.eval(
                 _UPDATE_EXACT_LUA, 1, settings.DLQ_REDIS_KEY, raw_item, json.dumps(record)
             )
             await redis_client.delete(lock_key)
             raise HTTPException(
                 status_code=503,
-                detail=f"Failed to enqueue retry to Celery broker: {exc}",
+                detail="Failed to enqueue DLQ retry to background worker.",
             )
 
         updated = await redis_client.eval(
@@ -435,12 +529,12 @@ async def retry_dlq_item(task_id: str):
         }
     except HTTPException:
         raise
-    except Exception as exc:
+    except Exception:
         try:
             await redis_client.delete(lock_key)
         except Exception:
             pass
-        raise HTTPException(status_code=500, detail=f"Unexpected DLQ retry error: {exc}")
+        raise HTTPException(status_code=500, detail="Unexpected DLQ retry error.")
 
 
 @router.delete("/{task_id}")
@@ -483,5 +577,5 @@ async def delete_dlq_item(task_id: str):
         }
     except HTTPException:
         raise
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"Unable to delete DLQ item: {exc}")
+    except Exception:
+        raise HTTPException(status_code=503, detail="Unable to delete DLQ item.")

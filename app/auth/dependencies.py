@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import Callable
 from typing import Any
 
@@ -72,6 +73,77 @@ def verify_request_origin(request: Request, *, required: bool = True) -> None:
     if required:
         raise HTTPException(status_code=403, detail="Origin or Referer header required for browser session mutation.")
 
+def _parse_trusted_proxy_networks(raw: str | None = None) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    source = settings.TRUSTED_PROXY_IPS if raw is None else raw
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for entry in (source or "").split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            continue
+    return nets
+
+
+def _parse_ip_safe(raw: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    if not raw:
+        return None
+    candidate = raw.strip()
+    if not candidate:
+        return None
+    try:
+        ip_obj = ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return ip_obj.ipv4_mapped
+    return ip_obj
+
+
+def _is_trusted_proxy(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    trusted_nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+) -> bool:
+    return any(ip_obj in net for net in trusted_nets)
+
+
+def get_trusted_client_ip(request: Request) -> str:
+    """Returns the verified client IP honoring forwarded headers ONLY from trusted proxies.
+
+    - When ``TRUSTED_PROXY_IPS`` is empty (default), ignores ``X-Forwarded-For`` and
+      ``X-Real-IP`` completely so spoofed headers can never bypass IP rate limits.
+    - When the direct peer belongs to ``TRUSTED_PROXY_IPS``, walks ``X-Forwarded-For``
+      right-to-left skipping trusted proxy hops and returns the first valid untrusted IP.
+    """
+    peer_raw = request.client.host if request.client is not None and request.client.host else ""
+    peer_ip = _parse_ip_safe(peer_raw)
+    if peer_ip is None:
+        return peer_raw or "unknown"
+
+    trusted_nets = _parse_trusted_proxy_networks()
+    if not trusted_nets or not _is_trusted_proxy(peer_ip, trusted_nets):
+        return str(peer_ip)
+
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        hops = [h.strip() for h in xff.split(",") if h.strip()]
+        for hop in reversed(hops):
+            hop_ip = _parse_ip_safe(hop)
+            if hop_ip is None:
+                # Stop at malformed entry; never trust attacker-controlled entries left of it.
+                break
+            if not _is_trusted_proxy(hop_ip, trusted_nets):
+                return str(hop_ip)
+
+    x_real = _parse_ip_safe(request.headers.get("x-real-ip", ""))
+    if x_real is not None and not _is_trusted_proxy(x_real, trusted_nets):
+        return str(x_real)
+
+    return str(peer_ip)
+
+
 # Atomic Redis Lua INCR + EXPIRE (eliminates permanent key leak on crash between commands)
 _ATOMIC_INCR_EXPIRE_LUA = """
 local count = redis.call('INCR', KEYS[1])
@@ -81,11 +153,83 @@ end
 return count
 """
 
+# Atomic Redis Lua TPM token-budget reservation (all-or-nothing check + INCRBY + EXPIRE)
+_ATOMIC_RESERVE_TPM_LUA = """
+local key = KEYS[1]
+local amount = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
+local ttl = tonumber(ARGV[3])
+local current = tonumber(redis.call('GET', key) or '0')
+if current + amount > limit then
+    return {0, current}
+end
+local updated = redis.call('INCRBY', key, amount)
+local cur_ttl = redis.call('TTL', key)
+if cur_ttl < 0 then
+    redis.call('EXPIRE', key, ttl)
+end
+return {1, updated}
+"""
+
+# Atomic Redis Lua TPM reconciliation (clamps >= 0 and preserves TTL)
+_ATOMIC_RECONCILE_TPM_LUA = """
+local key = KEYS[1]
+local delta = tonumber(ARGV[1])
+local ttl = tonumber(ARGV[2])
+local current = tonumber(redis.call('GET', key) or '0')
+local updated = current + delta
+if updated < 0 then
+    updated = 0
+end
+redis.call('SET', key, updated, 'EX', ttl)
+return updated
+"""
+
 
 async def check_atomic_rate_limit(redis_client: Any, key: str, limit: int, window_seconds: int = 60) -> tuple[bool, int]:
     """Returns ``(allowed, count)`` using atomic Redis Lua INCR+EXPIRE."""
     count = int(await redis_client.eval(_ATOMIC_INCR_EXPIRE_LUA, 1, key, str(window_seconds)))
     return count <= limit, count
+
+
+async def reserve_atomic_token_budget(
+    redis_client: Any,
+    key: str,
+    amount: int,
+    limit: int,
+    window_seconds: int = 60,
+) -> tuple[bool, int]:
+    """Atomically reserves ``amount`` tokens from a tenant's TPM window.
+
+    Returns ``(allowed, total_after_or_current)``.
+    """
+    tokens = max(0, int(amount))
+    if tokens == 0:
+        return True, 0
+    if tokens > int(limit):
+        return False, 0
+    res = await redis_client.eval(
+        _ATOMIC_RESERVE_TPM_LUA, 1, key, str(tokens), str(int(limit)), str(int(window_seconds))
+    )
+    allowed = bool(int(res[0]))
+    total = int(res[1])
+    return allowed, total
+
+
+async def reconcile_atomic_token_budget(
+    redis_client: Any,
+    key: str,
+    delta: int,
+    window_seconds: int = 60,
+) -> int:
+    """Atomically adjusts a tenant TPM reservation by ``actual - reserved`` (clamped >= 0)."""
+    if delta == 0:
+        return 0
+    return int(
+        await redis_client.eval(
+            _ATOMIC_RECONCILE_TPM_LUA, 1, key, str(int(delta)), str(int(window_seconds))
+        )
+    )
 
 
 async def enforce_login_rate_limit(request: Request, redis_client: Any) -> None:
@@ -100,9 +244,7 @@ async def enforce_login_rate_limit(request: Request, redis_client: Any) -> None:
                 detail="Authentication rate limiter unavailable.",
             )
         return
-    client_ip = (
-        request.client.host if request.client is not None and request.client.host else "unknown"
-    )
+    client_ip = get_trusted_client_ip(request)
     key = redis_login_rate_limit_key(client_ip)
     try:
         allowed, _ = await check_atomic_rate_limit(

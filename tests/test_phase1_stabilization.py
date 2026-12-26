@@ -110,6 +110,16 @@ class _FakeAsyncRedis:
                     return 1
                 return 0
 
+            if numkeys == 1 and "INCR" in script:
+                # _ATOMIC_INCR_EXPIRE_LUA
+                key = keys[0]
+                window_seconds = int(argv[0])
+                count = int(self.kv.get(key, "0")) + 1
+                self.kv[key] = str(count)
+                if count == 1:
+                    self.ttls[key] = window_seconds
+                return count
+
             if "INCR" in script:
                 # _RECORD_FAILURE_LUA
                 state_key, breaker_key, cooldown_key, probe_key = keys

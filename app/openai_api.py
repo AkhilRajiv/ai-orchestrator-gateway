@@ -35,10 +35,18 @@ from app.auth.context import (
     Permission,
     TenantContext,
     has_permission,
+    has_scope,
     redis_rate_limit_key,
     redis_session_key,
+    redis_tenant_rpm_key,
+    redis_tenant_tpm_key,
 )
-from app.auth.dependencies import check_atomic_rate_limit, resolve_request_auth
+from app.auth.dependencies import (
+    check_atomic_rate_limit,
+    reconcile_atomic_token_budget,
+    reserve_atomic_token_budget,
+    resolve_request_auth,
+)
 from app.config import settings
 from app.database import audit_store
 from app.guardrail import OutputGuardrail, input_guardrail
@@ -321,30 +329,140 @@ async def _authenticate_v1(
     return ctx, None
 
 
+def _rate_limit_fail_closed() -> bool:
+    return bool(
+        settings.RATE_LIMIT_FAIL_CLOSED
+        or settings.AUTH_RATE_LIMIT_FAIL_CLOSED
+        or settings.APP_ENV in ("staging", "production")
+    )
+
+
 async def _enforce_tenant_rate_limit(
     ctx: TenantContext,
     trace_id: str,
 ) -> JSONResponse | None:
+    """Enforces BOTH per-key/session RPM AND tenant-wide RPM atomically via Redis Lua."""
     redis_client = _deps.get("redis_client")
+    fail_closed = _rate_limit_fail_closed()
     if redis_client is None:
+        if fail_closed:
+            return _error_response(
+                status_code=503,
+                code="rate_limiter_unavailable",
+                message="Rate limiter is currently unavailable.",
+                error_type="server_error",
+                trace_id=trace_id,
+            )
         return None
-    rl_key = redis_rate_limit_key(ctx.tenant_id, ctx.api_key_id)
+
+    key_rl = redis_rate_limit_key(ctx.tenant_id, ctx.api_key_id)
+    tenant_rl = redis_tenant_rpm_key(ctx.tenant_id)
     try:
-        allowed, _count = await check_atomic_rate_limit(
-            redis_client, rl_key, settings.RATE_LIMIT_PER_MINUTE, 60
+        key_allowed, _ = await check_atomic_rate_limit(
+            redis_client, key_rl, settings.RATE_LIMIT_PER_MINUTE, 60
+        )
+        tenant_allowed, _ = await check_atomic_rate_limit(
+            redis_client, tenant_rl, settings.TENANT_RATE_LIMIT_PER_MINUTE, 60
         )
     except Exception:
-        # Degrade gracefully on transient Redis failure in dev/test; prod rate-limit alerts handle outage.
+        if fail_closed:
+            return _error_response(
+                status_code=503,
+                code="rate_limiter_unavailable",
+                message="Rate limiter is currently unavailable.",
+                error_type="server_error",
+                trace_id=trace_id,
+            )
         return None
-    if not allowed:
-        return _error_response(
+
+    if not key_allowed or not tenant_allowed:
+        return JSONResponse(
             status_code=429,
-            code="rate_limit_exceeded",
-            message="Tenant rate limit exceeded. Please retry shortly.",
-            error_type="rate_limit_error",
-            trace_id=trace_id,
+            content=_error_payload(
+                code="rate_limit_exceeded",
+                message="Tenant rate limit exceeded. Please retry shortly.",
+                error_type="rate_limit_error",
+                trace_id=trace_id,
+            ),
+            headers={"X-Trace-Id": trace_id, "Retry-After": "60"},
         )
     return None
+
+
+async def _reserve_tenant_tpm(
+    ctx: TenantContext,
+    reserved_tokens: int,
+    trace_id: str,
+) -> tuple[bool, JSONResponse | None]:
+    """Atomically reserves estimated tokens against the tenant-wide TPM window."""
+    redis_client = _deps.get("redis_client")
+    fail_closed = _rate_limit_fail_closed()
+    if redis_client is None:
+        if fail_closed:
+            return False, _error_response(
+                status_code=503,
+                code="rate_limiter_unavailable",
+                message="Token rate limiter is currently unavailable.",
+                error_type="server_error",
+                trace_id=trace_id,
+            )
+        return False, None
+
+    tpm_key = redis_tenant_tpm_key(ctx.tenant_id)
+    try:
+        allowed, _ = await reserve_atomic_token_budget(
+            redis_client,
+            tpm_key,
+            reserved_tokens,
+            settings.TENANT_TOKEN_LIMIT_PER_MINUTE,
+            60,
+        )
+    except Exception:
+        if fail_closed:
+            return False, _error_response(
+                status_code=503,
+                code="rate_limiter_unavailable",
+                message="Token rate limiter is currently unavailable.",
+                error_type="server_error",
+                trace_id=trace_id,
+            )
+        return False, None
+
+    if not allowed:
+        return False, JSONResponse(
+            status_code=429,
+            content=_error_payload(
+                code="token_rate_limit_exceeded",
+                message="Tenant token-per-minute quota exceeded. Please retry shortly.",
+                error_type="rate_limit_error",
+                trace_id=trace_id,
+            ),
+            headers={"X-Trace-Id": trace_id, "Retry-After": "60"},
+        )
+    return True, None
+
+
+async def _reconcile_tenant_tpm(
+    ctx: TenantContext,
+    reserved_tokens: int,
+    actual_tokens: int,
+) -> None:
+    """Reconciles a tenant TPM reservation (best effort, clamped >= 0 in Redis Lua)."""
+    redis_client = _deps.get("redis_client")
+    if redis_client is None or reserved_tokens <= 0:
+        return
+    delta = int(actual_tokens) - int(reserved_tokens)
+    if delta == 0:
+        return
+    try:
+        await reconcile_atomic_token_budget(
+            redis_client,
+            redis_tenant_tpm_key(ctx.tenant_id),
+            delta,
+            60,
+        )
+    except Exception:
+        pass
 
 
 async def _load_tenant_history(
@@ -681,7 +799,7 @@ async def chat_completions_v1(payload: ChatCompletionRequest, request: Request):
         return auth_err
     assert ctx is not None
 
-    # 2. Tenant-scoped atomic rate limit
+    # 2. Tenant-scoped + per-key atomic RPM limit (cannot be bypassed by creating extra API keys)
     rl_err = await _enforce_tenant_rate_limit(ctx, trace_id)
     if rl_err is not None:
         return rl_err
@@ -765,6 +883,14 @@ async def chat_completions_v1(payload: ChatCompletionRequest, request: Request):
     masked_last_user = sanitized_messages[user_indices[-1]].content
     effective_privacy_mode = payload.privacy_mode or "cloud_allowed"
     local_only = effective_privacy_mode == "local_only"
+    max_toks = payload.max_tokens or int(settings.PROVIDER_DEFAULT_MAX_TOKENS)
+    prompt_chars_est = sum(len(m.content) for m in sanitized_messages)
+    prompt_tokens_est = max(1, (prompt_chars_est + 3) // 4) if prompt_chars_est else 1
+    reserved_tpm_tokens = prompt_tokens_est + max_toks
+
+    tpm_reserved, tpm_err = await _reserve_tenant_tpm(ctx, reserved_tpm_tokens, trace_id)
+    if tpm_err is not None:
+        return tpm_err
 
     # 5. Load tenant-scoped conversation history (only when conversation_id supplied)
     history_msgs = await _load_tenant_history(ctx.tenant_id, payload.conversation_id)
@@ -788,6 +914,8 @@ async def chat_completions_v1(payload: ChatCompletionRequest, request: Request):
 
     model_router = _deps.get("model_router")
     if model_router is None:
+        if tpm_reserved:
+            await _reconcile_tenant_tpm(ctx, reserved_tpm_tokens, 0)
         return _error_response(
             status_code=503,
             code="router_unavailable",
@@ -824,6 +952,8 @@ async def chat_completions_v1(payload: ChatCompletionRequest, request: Request):
             cached = None
 
         if cached and isinstance(cached.get("payload"), dict) and "response" in cached["payload"]:
+            if tpm_reserved:
+                await _reconcile_tenant_tpm(ctx, reserved_tpm_tokens, 0)
             hit_payload = cached["payload"]
             cached_answer = str(hit_payload["response"])
             cached_model = str(hit_payload.get("model_id") or payload.model or "semantic-cache")
@@ -911,6 +1041,8 @@ async def chat_completions_v1(payload: ChatCompletionRequest, request: Request):
     )
 
     if not candidates:
+        if tpm_reserved:
+            await _reconcile_tenant_tpm(ctx, reserved_tpm_tokens, 0)
         is_privacy_block = has_pii or local_only
         status_code = 422 if is_privacy_block else 503
         err_code = "no_eligible_private_provider" if is_privacy_block else "no_eligible_provider"
@@ -949,7 +1081,6 @@ async def chat_completions_v1(payload: ChatCompletionRequest, request: Request):
         if isinstance(payload.stop, str)
         else tuple(payload.stop or ())
     )
-    max_toks = payload.max_tokens or int(settings.PROVIDER_DEFAULT_MAX_TOKENS)
 
     # 9A. Streaming SSE Path
     if payload.stream:
@@ -957,226 +1088,194 @@ async def chat_completions_v1(payload: ChatCompletionRequest, request: Request):
             nonlocal start_perf
             created_ts = int(datetime.now(timezone.utc).timestamp())
             last_err: ProviderError | None = None
+            tpm_reconciled = False
 
-            for idx, (pid, model_id) in enumerate(candidates):
-                provider = model_router.provider_registry.get(pid)
-                if provider is None:
-                    continue
-                breaker = model_router.get_breaker(pid)
-                req = InferenceRequest(
-                    messages=full_messages,
-                    model=model_id,
-                    temperature=payload.temperature,
-                    max_tokens=max_toks,
-                    stream=True,
-                    response_format=resp_format,
-                    tools=tuple(payload.tools or ()),
-                    stop=stop_tuple,
-                    request_id=request_id,
-                    trace_id=trace_id,
-                )
-                stream_started = False
-                role_sent = False
-                ttft_ms: int | None = None
-                total_bytes = 0
-                captured_parts: list[str] = []
-                captured_len = 0
-                final_usage: UsageMetrics | None = None
-                finish_reason = "stop"
-                call_start = time.perf_counter()
-                stream_iter = provider.stream(req)
-                try:
-                    async for chunk in stream_iter:
-                        if await request.is_disconnected():
-                            raise asyncio.CancelledError("Client disconnected.")
-                        if chunk.error is not None:
-                            raise chunk.error
-
-                        if chunk.usage is not None:
-                            final_usage = chunk.usage
-                        if chunk.finish_reason is not None:
-                            finish_reason = chunk.finish_reason
-
-                        has_delta = bool(
-                            chunk.delta_text or chunk.tool_call_delta or chunk.tool_call_deltas
-                        )
-                        if has_delta:
-                            if not stream_started:
-                                stream_started = True
-                                ttft_ms = int(round((time.perf_counter() - call_start) * 1000.0))
-                            delta_obj: dict[str, Any] = {}
-                            if not role_sent:
-                                delta_obj["role"] = "assistant"
-                                role_sent = True
-                            if chunk.delta_text:
-                                delta_obj["content"] = chunk.delta_text
-                                if captured_len < MAX_STREAM_CAPTURE_CHARS:
-                                    remaining = MAX_STREAM_CAPTURE_CHARS - captured_len
-                                    captured_parts.append(chunk.delta_text[:remaining])
-                                    captured_len += min(len(chunk.delta_text), remaining)
-                            if chunk.tool_call_deltas:
-                                delta_obj["tool_calls"] = list(chunk.tool_call_deltas)
-                            elif chunk.tool_call_delta:
-                                delta_obj["tool_calls"] = [chunk.tool_call_delta]
-
-                            frame = _sse_event({
-                                "id": completion_id,
-                                "object": "chat.completion.chunk",
-                                "created": created_ts,
-                                "model": model_id,
-                                "choices": [
-                                    {"index": 0, "delta": delta_obj, "finish_reason": None}
-                                ],
-                            })
-                            total_bytes += len(frame.encode("utf-8"))
-                            if total_bytes > MAX_STREAM_BYTES:
-                                raise ProviderError(
-                                    ProviderErrorCode.INVALID_RESPONSE,
-                                    "Streaming response exceeded maximum byte limit.",
-                                    provider_id=pid,
-                                    fallback_eligible=False,
-                                    trips_circuit_breaker=False,
-                                )
-                            yield frame
-
-                    # Completed cleanly
-                    call_latency_s = max(0.0, time.perf_counter() - call_start)
-                    try:
-                        await breaker.record_success()
-                    except Exception:
-                        pass
-                    record_provider_runtime_status(
-                        pid, "available", f"Last live stream succeeded using '{model_id}'."
-                    )
-                    record_provider_inference_metrics(
-                        provider_id=pid,
+            try:
+                for idx, (pid, model_id) in enumerate(candidates):
+                    provider = model_router.provider_registry.get(pid)
+                    if provider is None:
+                        continue
+                    breaker = model_router.get_breaker(pid)
+                    req = InferenceRequest(
+                        messages=full_messages,
                         model=model_id,
-                        outcome="success",
-                        latency_seconds=call_latency_s,
-                        usage=final_usage,
+                        temperature=payload.temperature,
+                        max_tokens=max_toks,
+                        stream=True,
+                        response_format=resp_format,
+                        tools=tuple(payload.tools or ()),
+                        stop=stop_tuple,
+                        request_id=request_id,
+                        trace_id=trace_id,
                     )
-                    total_latency_s = max(0.0, time.perf_counter() - start_perf)
-                    total_latency_ms = int(round(total_latency_s * 1000.0))
-                    end_chunk: dict[str, Any] = {
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created_ts,
-                        "model": model_id,
-                        "choices": [
-                            {"index": 0, "delta": {}, "finish_reason": finish_reason}
-                        ],
-                        "x_gateway": {
-                            "request_id": request_id,
-                            "trace_id": trace_id,
-                            "provider": pid,
-                            "model": model_id,
-                            "route_reason": "fallback" if idx > 0 else "primary",
-                            "cache_hit": False,
-                            "pii_detected": has_pii,
-                            "pii_types": all_pii_types,
-                            "privacy_mode": effective_privacy_mode,
-                            "latency_ms": total_latency_ms,
-                            "ttft_ms": ttft_ms,
-                        },
-                    }
-                    if final_usage is not None:
-                        end_chunk["usage"] = _usage_to_openai_dict(final_usage)
-                    yield _sse_event(end_chunk)
-                    yield "data: [DONE]\n\n"
+                    stream_started = False
+                    role_sent = False
+                    ttft_ms: int | None = None
+                    total_bytes = 0
+                    captured_parts: list[str] = []
+                    captured_len = 0
+                    final_usage: UsageMetrics | None = None
+                    finish_reason = "stop"
+                    call_start = time.perf_counter()
+                    stream_iter = provider.stream(req)
+                    try:
+                        async for chunk in stream_iter:
+                            if await request.is_disconnected():
+                                raise asyncio.CancelledError("Client disconnected.")
+                            if chunk.error is not None:
+                                raise chunk.error
 
-                    if payload.store:
-                        await _append_tenant_history(
-                            ctx.tenant_id,
-                            payload.conversation_id,
-                            masked_last_user,
-                            "".join(captured_parts),
-                        )
-                    _record_v1_observation(
-                        ctx=ctx,
-                        request_id=request_id,
-                        trace_id=trace_id,
-                        conversation_id=payload.conversation_id,
-                        provider_id=pid,
-                        model_id=model_id,
-                        mode="stream",
-                        outcome="success",
-                        cache_hit=False,
-                        pii_detected=has_pii,
-                        pii_types=all_pii_types,
-                        intent_category=canonical_intent,
-                        latency_s=total_latency_s,
-                        ttft_ms=ttft_ms,
-                        usage=final_usage,
-                        reason_codes=["STREAM_OK", "FALLBACK_USED"] if idx > 0 else ["STREAM_OK"],
-                    )
-                    await _persist_usage_record_best_effort(
-                        ctx=ctx,
-                        request_id=request_id,
-                        trace_id=trace_id,
-                        conversation_id=payload.conversation_id,
-                        provider_id=pid,
-                        model_id=model_id,
-                        mode="stream",
-                        outcome="success",
-                        cache_hit=False,
-                        pii_detected=has_pii,
-                        usage=final_usage,
-                        latency_ms=total_latency_ms,
-                        ttft_ms=ttft_ms,
-                    )
-                    return
+                            if chunk.usage is not None:
+                                final_usage = chunk.usage
+                            if chunk.finish_reason is not None:
+                                finish_reason = chunk.finish_reason
 
-                except asyncio.CancelledError:
-                    total_latency_s = max(0.0, time.perf_counter() - start_perf)
-                    _record_v1_observation(
-                        ctx=ctx,
-                        request_id=request_id,
-                        trace_id=trace_id,
-                        conversation_id=payload.conversation_id,
-                        provider_id=pid,
-                        model_id=model_id,
-                        mode="stream",
-                        outcome="cancelled",
-                        cache_hit=False,
-                        pii_detected=has_pii,
-                        pii_types=all_pii_types,
-                        intent_category=canonical_intent,
-                        latency_s=total_latency_s,
-                        ttft_ms=ttft_ms,
-                        error_code="cancelled",
-                        reason_codes=["CLIENT_CANCELLED"],
-                    )
-                    await _persist_usage_record_best_effort(
-                        ctx=ctx,
-                        request_id=request_id,
-                        trace_id=trace_id,
-                        conversation_id=payload.conversation_id,
-                        provider_id=pid,
-                        model_id=model_id,
-                        mode="stream",
-                        outcome="cancelled",
-                        cache_hit=False,
-                        pii_detected=has_pii,
-                        usage=None,
-                        latency_ms=int(round(total_latency_s * 1000.0)),
-                        ttft_ms=ttft_ms,
-                        error_code="cancelled",
-                    )
-                    raise
-                except ProviderError as err:
-                    last_err = err
-                    call_latency_s = max(0.0, time.perf_counter() - call_start)
-                    model_router._record_provider_failure(pid, model_id, err, call_latency_s)
-                    if err.trips_circuit_breaker:
+                            has_delta = bool(
+                                chunk.delta_text or chunk.tool_call_delta or chunk.tool_call_deltas
+                            )
+                            if has_delta:
+                                if not stream_started:
+                                    stream_started = True
+                                    ttft_ms = int(round((time.perf_counter() - call_start) * 1000.0))
+                                delta_obj: dict[str, Any] = {}
+                                if not role_sent:
+                                    delta_obj["role"] = "assistant"
+                                    role_sent = True
+                                if chunk.delta_text:
+                                    delta_obj["content"] = chunk.delta_text
+                                    if captured_len < MAX_STREAM_CAPTURE_CHARS:
+                                        remaining = MAX_STREAM_CAPTURE_CHARS - captured_len
+                                        captured_parts.append(chunk.delta_text[:remaining])
+                                        captured_len += min(len(chunk.delta_text), remaining)
+                                if chunk.tool_call_deltas:
+                                    delta_obj["tool_calls"] = list(chunk.tool_call_deltas)
+                                elif chunk.tool_call_delta:
+                                    delta_obj["tool_calls"] = [chunk.tool_call_delta]
+
+                                frame = _sse_event({
+                                    "id": completion_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created_ts,
+                                    "model": model_id,
+                                    "choices": [
+                                        {"index": 0, "delta": delta_obj, "finish_reason": None}
+                                    ],
+                                })
+                                total_bytes += len(frame.encode("utf-8"))
+                                if total_bytes > MAX_STREAM_BYTES:
+                                    raise ProviderError(
+                                        ProviderErrorCode.INVALID_RESPONSE,
+                                        "Streaming response exceeded maximum byte limit.",
+                                        provider_id=pid,
+                                        fallback_eligible=False,
+                                        trips_circuit_breaker=False,
+                                    )
+                                yield frame
+
+                        # Completed cleanly
+                        call_latency_s = max(0.0, time.perf_counter() - call_start)
                         try:
-                            await breaker.record_failure()
+                            await breaker.record_success()
                         except Exception:
                             pass
-                    # CRITICAL: NEVER fall back after output has started!
-                    if stream_started or not can_fallback_after_error(
-                        err, stream_started=stream_started
-                    ):
-                        _status, err_type, safe_msg = _map_provider_error(err)
+                        record_provider_runtime_status(
+                            pid, "available", f"Last live stream succeeded using '{model_id}'."
+                        )
+                        record_provider_inference_metrics(
+                            provider_id=pid,
+                            model=model_id,
+                            outcome="success",
+                            latency_seconds=call_latency_s,
+                            usage=final_usage,
+                        )
+                        total_latency_s = max(0.0, time.perf_counter() - start_perf)
+                        total_latency_ms = int(round(total_latency_s * 1000.0))
+                        end_chunk: dict[str, Any] = {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created_ts,
+                            "model": model_id,
+                            "choices": [
+                                {"index": 0, "delta": {}, "finish_reason": finish_reason}
+                            ],
+                            "x_gateway": {
+                                "request_id": request_id,
+                                "trace_id": trace_id,
+                                "provider": pid,
+                                "model": model_id,
+                                "route_reason": "fallback" if idx > 0 else "primary",
+                                "cache_hit": False,
+                                "pii_detected": has_pii,
+                                "pii_types": all_pii_types,
+                                "privacy_mode": effective_privacy_mode,
+                                "latency_ms": total_latency_ms,
+                                "ttft_ms": ttft_ms,
+                            },
+                        }
+                        if final_usage is not None:
+                            end_chunk["usage"] = _usage_to_openai_dict(final_usage)
+                        yield _sse_event(end_chunk)
+                        yield "data: [DONE]\n\n"
+
+                        if payload.store:
+                            await _append_tenant_history(
+                                ctx.tenant_id,
+                                payload.conversation_id,
+                                masked_last_user,
+                                "".join(captured_parts),
+                            )
+                        _record_v1_observation(
+                            ctx=ctx,
+                            request_id=request_id,
+                            trace_id=trace_id,
+                            conversation_id=payload.conversation_id,
+                            provider_id=pid,
+                            model_id=model_id,
+                            mode="stream",
+                            outcome="success",
+                            cache_hit=False,
+                            pii_detected=has_pii,
+                            pii_types=all_pii_types,
+                            intent_category=canonical_intent,
+                            latency_s=total_latency_s,
+                            ttft_ms=ttft_ms,
+                            usage=final_usage,
+                            reason_codes=["STREAM_OK", "FALLBACK_USED"] if idx > 0 else ["STREAM_OK"],
+                        )
+                        await _persist_usage_record_best_effort(
+                            ctx=ctx,
+                            request_id=request_id,
+                            trace_id=trace_id,
+                            conversation_id=payload.conversation_id,
+                            provider_id=pid,
+                            model_id=model_id,
+                            mode="stream",
+                            outcome="success",
+                            cache_hit=False,
+                            pii_detected=has_pii,
+                            usage=final_usage,
+                            latency_ms=total_latency_ms,
+                            ttft_ms=ttft_ms,
+                        )
+                        if tpm_reserved and not tpm_reconciled:
+                            actual_toks = (
+                                final_usage.total_tokens
+                                if final_usage is not None
+                                else prompt_tokens_est + (max(1, (captured_len + 3) // 4) if captured_len else 0)
+                            )
+                            await _reconcile_tenant_tpm(ctx, reserved_tpm_tokens, actual_toks)
+                            tpm_reconciled = True
+                        return
+
+                    except asyncio.CancelledError:
+                        if tpm_reserved and not tpm_reconciled:
+                            actual_toks = (
+                                prompt_tokens_est + (max(1, (captured_len + 3) // 4) if captured_len else 0)
+                                if stream_started
+                                else 0
+                            )
+                            await _reconcile_tenant_tpm(ctx, reserved_tpm_tokens, actual_toks)
+                            tpm_reconciled = True
                         total_latency_s = max(0.0, time.perf_counter() - start_perf)
                         _record_v1_observation(
                             ctx=ctx,
@@ -1186,49 +1285,110 @@ async def chat_completions_v1(payload: ChatCompletionRequest, request: Request):
                             provider_id=pid,
                             model_id=model_id,
                             mode="stream",
-                            outcome="error",
+                            outcome="cancelled",
                             cache_hit=False,
                             pii_detected=has_pii,
                             pii_types=all_pii_types,
                             intent_category=canonical_intent,
                             latency_s=total_latency_s,
                             ttft_ms=ttft_ms,
-                            error_code=err.code.value,
-                            reason_codes=[f"STREAM_ERROR_{err.code.value.upper()}"],
+                            error_code="cancelled",
+                            reason_codes=["CLIENT_CANCELLED"],
                         )
-                        # Deliberately omit data: [DONE] so clients detect incomplete stream!
-                        yield _sse_event(
-                            _error_payload(
-                                code=err.code.value,
-                                message=safe_msg,
-                                error_type=err_type,
+                        await _persist_usage_record_best_effort(
+                            ctx=ctx,
+                            request_id=request_id,
+                            trace_id=trace_id,
+                            conversation_id=payload.conversation_id,
+                            provider_id=pid,
+                            model_id=model_id,
+                            mode="stream",
+                            outcome="cancelled",
+                            cache_hit=False,
+                            pii_detected=has_pii,
+                            usage=None,
+                            latency_ms=int(round(total_latency_s * 1000.0)),
+                            ttft_ms=ttft_ms,
+                            error_code="cancelled",
+                        )
+                        raise
+                    except ProviderError as err:
+                        last_err = err
+                        call_latency_s = max(0.0, time.perf_counter() - call_start)
+                        model_router._record_provider_failure(pid, model_id, err, call_latency_s)
+                        if err.trips_circuit_breaker:
+                            try:
+                                await breaker.record_failure()
+                            except Exception:
+                                pass
+                        # CRITICAL: NEVER fall back after output has started!
+                        if stream_started or not can_fallback_after_error(
+                            err, stream_started=stream_started
+                        ):
+                            _status, err_type, safe_msg = _map_provider_error(err)
+                            total_latency_s = max(0.0, time.perf_counter() - start_perf)
+                            _record_v1_observation(
+                                ctx=ctx,
+                                request_id=request_id,
                                 trace_id=trace_id,
+                                conversation_id=payload.conversation_id,
+                                provider_id=pid,
+                                model_id=model_id,
+                                mode="stream",
+                                outcome="error",
+                                cache_hit=False,
+                                pii_detected=has_pii,
+                                pii_types=all_pii_types,
+                                intent_category=canonical_intent,
+                                latency_s=total_latency_s,
+                                ttft_ms=ttft_ms,
+                                error_code=err.code.value,
+                                reason_codes=[f"STREAM_ERROR_{err.code.value.upper()}"],
                             )
-                        )
-                        return
-                finally:
-                    aclose = getattr(stream_iter, "aclose", None)
-                    if aclose is not None:
-                        try:
-                            await aclose()
-                        except Exception:
-                            pass
+                            # Deliberately omit data: [DONE] so clients detect incomplete stream!
+                            yield _sse_event(
+                                _error_payload(
+                                    code=err.code.value,
+                                    message=safe_msg,
+                                    error_type=err_type,
+                                    trace_id=trace_id,
+                                )
+                            )
+                            if tpm_reserved and not tpm_reconciled:
+                                actual_toks = (
+                                    prompt_tokens_est + (max(1, (captured_len + 3) // 4) if captured_len else 0)
+                                    if stream_started
+                                    else 0
+                                )
+                                await _reconcile_tenant_tpm(ctx, reserved_tpm_tokens, actual_toks)
+                                tpm_reconciled = True
+                            return
+                    finally:
+                        aclose = getattr(stream_iter, "aclose", None)
+                        if aclose is not None:
+                            try:
+                                await aclose()
+                            except Exception:
+                                pass
 
-            # All candidates failed before output started
-            err_to_map = last_err or ProviderError(
-                ProviderErrorCode.PROVIDER_UNAVAILABLE,
-                "All eligible streaming providers failed.",
-                provider_id="router",
-            )
-            _status, err_type, safe_msg = _map_provider_error(err_to_map)
-            yield _sse_event(
-                _error_payload(
-                    code=err_to_map.code.value,
-                    message=safe_msg,
-                    error_type=err_type,
-                    trace_id=trace_id,
+                # All candidates failed before output started
+                err_to_map = last_err or ProviderError(
+                    ProviderErrorCode.PROVIDER_UNAVAILABLE,
+                    "All eligible streaming providers failed.",
+                    provider_id="router",
                 )
-            )
+                _status, err_type, safe_msg = _map_provider_error(err_to_map)
+                yield _sse_event(
+                    _error_payload(
+                        code=err_to_map.code.value,
+                        message=safe_msg,
+                        error_type=err_type,
+                        trace_id=trace_id,
+                    )
+                )
+            finally:
+                if tpm_reserved and not tpm_reconciled:
+                    await _reconcile_tenant_tpm(ctx, reserved_tpm_tokens, 0)
 
         return StreamingResponse(
             _event_stream(),
@@ -1333,6 +1493,10 @@ async def chat_completions_v1(payload: ChatCompletionRequest, request: Request):
                 error_type="provider_error",
                 trace_id=trace_id,
             )
+
+        if tpm_reserved:
+            actual_toks = resp.usage.total_tokens if resp.usage is not None else prompt_tokens_est
+            await _reconcile_tenant_tpm(ctx, reserved_tpm_tokens, actual_toks)
 
         call_latency_s = max(0.0, time.perf_counter() - call_start)
         try:
@@ -1440,6 +1604,8 @@ async def chat_completions_v1(payload: ChatCompletionRequest, request: Request):
         )
 
     # All eligible candidates failed
+    if tpm_reserved:
+        await _reconcile_tenant_tpm(ctx, reserved_tpm_tokens, 0)
     err_final = last_err or ProviderError(
         ProviderErrorCode.PROVIDER_UNAVAILABLE,
         "All eligible providers failed.",

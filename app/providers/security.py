@@ -13,6 +13,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
+import socket
 from collections.abc import Collection
 from urllib.parse import urlsplit
 
@@ -266,3 +267,62 @@ def validate_extra_headers(headers: dict[str, str] | None) -> dict[str, str]:
             raise ValueError(f"Header '{k}' cannot be overridden via extra_headers.")
         clean[k] = v
     return clean
+
+
+def resolve_and_validate_provider_host(
+    base_url: str,
+    *,
+    app_env: str = "development",
+    allow_http_local: bool = False,
+    allowed_private_hosts: Collection[str] = (),
+    resolver: Any = None,
+) -> list[str]:
+    """Defense-in-depth DNS resolution check blocking hosts resolving to prohibited IPs.
+
+    NOTE: Pre-connect DNS resolution narrows SSRF exposure but does NOT eliminate
+    TOCTOU DNS rebinding completely (a second lookup inside the HTTP client could
+    return a different IP). Production deployments MUST also enforce outbound egress
+    firewalling at the container/host network boundary.
+    """
+    validated_url = validate_provider_base_url(
+        base_url,
+        app_env=app_env,
+        allow_http_local=allow_http_local,
+        allowed_private_hosts=allowed_private_hosts,
+    )
+    parts = urlsplit(validated_url)
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    port = parts.port if parts.port is not None else (443 if parts.scheme.lower() == "https" else 80)
+    approved_endpoints = _parse_allowed_private_endpoints(allowed_private_hosts)
+    endpoint_approved = (host, port) in approved_endpoints
+
+    getaddrinfo = resolver if resolver is not None else socket.getaddrinfo
+    try:
+        infos = getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except Exception as exc:
+        raise ValueError("Provider hostname could not be resolved.") from exc
+
+    resolved_ips: list[str] = []
+    for entry in infos or []:
+        sockaddr = entry[4] if len(entry) > 4 else None
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+        except ValueError as exc:
+            raise ValueError("Provider hostname returned an invalid IP address.") from exc
+        if _is_disallowed_ip(ip_obj) and not endpoint_approved:
+            env = (app_env or "development").strip().lower()
+            is_prod_like = env in ("staging", "production")
+            if is_prod_like or not (
+                allow_http_local and ip_obj.is_loopback and not host.endswith(".localhost")
+            ):
+                raise ValueError(
+                    "Provider hostname resolved to a prohibited internal IP address."
+                )
+        resolved_ips.append(str(ip_obj))
+
+    if not resolved_ips:
+        raise ValueError("Provider hostname resolved to zero addresses.")
+    return resolved_ips

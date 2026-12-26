@@ -14,6 +14,11 @@ class Settings(BaseSettings):
     # Stage 1: Defense & Routing Config
     REDIS_URL: str = "redis://localhost:6379/0"
     RATE_LIMIT_PER_MINUTE: int = 50
+    TENANT_RATE_LIMIT_PER_MINUTE: int = 60
+    TENANT_TOKEN_LIMIT_PER_MINUTE: int = 60_000
+    RATE_LIMIT_FAIL_CLOSED: bool = False  # Forced True in staging/production
+    TRUSTED_PROXY_IPS: str = ""  # Comma-separated IPs/CIDRs; empty = trust no forwarded headers
+    ENABLE_API_DOCS: bool | None = None  # None = enabled in dev/test, disabled in staging/production
 
     # Stage 4 & 7: Fallback & Cloud AI Config (optional — gateway boots with zero provider keys)
     GROQ_API_KEY: str = ""
@@ -29,13 +34,16 @@ class Settings(BaseSettings):
     ALLOWED_PRIVATE_PROVIDER_HOSTS: str = ""  # Comma-separated host:port allowlist entries
     PROVIDER_MAX_RETRIES: int = 0
     PROVIDER_DEFAULT_MAX_TOKENS: int = 512
+    PROVIDER_DNS_EGRESS_CHECK: bool = True  # Pre-connect DNS IP check in staging/production (defense-in-depth)
 
     # Optional Admin API Key (when set, protects /api/v1/dlq endpoints via X-API-Key header)
     ADMIN_API_KEY: str = ""
+    DLQ_REQUIRE_AUTH: bool = False  # Forced True in staging/production
 
-    # Metrics protection (internal Docker network default; enable auth when externally exposed)
+    # Metrics protection (fail-closed in staging/production unless METRICS_ALLOW_UNAUTH_INTERNAL=true)
     METRICS_REQUIRE_AUTH: bool = False
     METRICS_AUTH_TOKEN: str = ""
+    METRICS_ALLOW_UNAUTH_INTERNAL: bool = False
 
     # Optional Embedding & Local Inference Modes (CPU-only safe defaults; zero downloads on import)
     EMBEDDING_MODE: str = "disabled"  # disabled | local_minilm | openai_compatible
@@ -159,6 +167,10 @@ class Settings(BaseSettings):
 
         if self.RATE_LIMIT_PER_MINUTE < 1:
             raise ValueError("RATE_LIMIT_PER_MINUTE must be >= 1")
+        if self.TENANT_RATE_LIMIT_PER_MINUTE < 1:
+            raise ValueError("TENANT_RATE_LIMIT_PER_MINUTE must be >= 1")
+        if self.TENANT_TOKEN_LIMIT_PER_MINUTE < 1:
+            raise ValueError("TENANT_TOKEN_LIMIT_PER_MINUTE must be >= 1")
         if self.SEMAPHORE_LIMIT < 1:
             raise ValueError("SEMAPHORE_LIMIT must be >= 1")
         if self.LOCAL_MAX_NEW_TOKENS < 16:
@@ -199,5 +211,11 @@ class Settings(BaseSettings):
         if self.LOGIN_RATE_LIMIT_PER_MINUTE < 1:
             raise ValueError("LOGIN_RATE_LIMIT_PER_MINUTE must be >= 1")
         return self
+
+    def api_docs_enabled(self) -> bool:
+        """Returns whether OpenAPI/Swagger/ReDoc endpoints should be exposed."""
+        if self.ENABLE_API_DOCS is not None:
+            return bool(self.ENABLE_API_DOCS)
+        return self.APP_ENV not in ("staging", "production")
 
 settings = Settings()

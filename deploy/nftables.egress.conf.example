@@ -1,0 +1,49 @@
+# Example Host-Level Egress Firewall Rules (nftables) for Docker Self-Hosted Deployments
+#
+# IMPORTANT: Application-level URL validation and pre-connect DNS checks CANNOT completely
+# eliminate TOCTOU DNS rebinding by themselves. Enforce outbound restrictions at the OS /
+# Docker host network boundary so backend/worker containers can NEVER reach internal,
+# loopback, link-local (cloud metadata 169.254.169.254), CGNAT, or arbitrary ports.
+#
+# Adapt interface/subnet names to match your host (`docker network inspect`).
+# Apply with: sudo nft -f deploy/nftables.egress.conf.example
+
+table inet aog_egress {
+    chain docker_user_egress {
+        type filter hook forward priority -5; policy accept;
+
+        # Restrict only traffic originating from the backend/celery egress bridge subnet.
+        # Replace with your actual Docker egress network CIDR.
+        ip saddr != 172.30.0.0/24 accept
+
+        # Allow established return traffic.
+        ct state established,related accept
+
+        # Allow DNS resolution to the host/Docker resolver only (udp/tcp 53).
+        udp dport 53 accept
+        tcp dport 53 accept
+
+        # Optional: allow ONLY an explicitly approved local-private inference worker IP:port.
+        # Uncomment and replace placeholders when using ADR-006 external local GPU worker:
+        # ip daddr 192.168.1.50 tcp dport 8080 accept
+
+        # Block loopback, RFC 1918 private, CGNAT, link-local/metadata, multicast, and reserved ranges.
+        ip daddr {
+            0.0.0.0/8,
+            10.0.0.0/8,
+            100.64.0.0/10,
+            127.0.0.0/8,
+            169.254.0.0/16,
+            172.16.0.0/12,
+            192.168.0.0/16,
+            224.0.0.0/4,
+            240.0.0.0/4
+        } counter reject
+
+        # Allow public outbound HTTPS (TCP/443) only.
+        tcp dport 443 accept
+
+        # Deny all other outbound egress from gateway containers.
+        counter drop
+    }
+}

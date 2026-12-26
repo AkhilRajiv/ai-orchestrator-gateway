@@ -89,6 +89,10 @@ def populate_default_registry(
                 allowed_private_hosts=allowed_private,
                 read_timeout=float(settings.GROQ_TIMEOUT_SECONDS),
                 max_retries=int(settings.PROVIDER_MAX_RETRIES),
+                enforce_dns_egress_check=bool(
+                    settings.PROVIDER_DNS_EGRESS_CHECK
+                    and settings.APP_ENV in ("staging", "production")
+                ),
             )
             registry.register(adapter)
             registered.append("groq")

@@ -146,9 +146,19 @@ def can_manage_target_role(actor_role: str, target_current_role: str, target_new
 # --- Cross-store tenant isolation key & filter builders ---
 
 def redis_rate_limit_key(tenant_id: UUID | str, api_key_id: UUID | str | None = None) -> str:
-    """Tenant-namespaced Redis rate-limit key."""
+    """Tenant-namespaced per-key/session Redis RPM rate-limit key."""
     key_part = str(api_key_id) if api_key_id is not None else "session"
     return f"rl:{tenant_id}:{key_part}:min"
+
+
+def redis_tenant_rpm_key(tenant_id: UUID | str) -> str:
+    """Tenant-wide Redis RPM key (cannot be bypassed by creating extra API keys)."""
+    return f"rl:tenant:{tenant_id}:rpm:min"
+
+
+def redis_tenant_tpm_key(tenant_id: UUID | str) -> str:
+    """Tenant-wide Redis TPM token-budget key."""
+    return f"rl:tenant:{tenant_id}:tpm:min"
 
 
 def redis_login_rate_limit_key(client_ip: str) -> str:

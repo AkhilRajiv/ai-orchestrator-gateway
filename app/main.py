@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse
 from prometheus_fastapi_instrumentator import Instrumentator
 import redis.asyncio as redis
 
+from app.auth.dependencies import check_atomic_rate_limit, get_trusted_client_ip
 from app.auth.router import configure_auth_dependencies, router as auth_router
 from app.cache import vector_cache
 from app.config import settings
@@ -190,11 +191,15 @@ async def lifespan(_app: FastAPI):
             pass
 
 
+_docs_enabled = settings.api_docs_enabled()
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.VERSION,
     description="Universal AI Response Orchestrator Gateway (Hybrid Edition)",
     lifespan=lifespan,
+    docs_url="/docs" if _docs_enabled else None,
+    redoc_url="/redoc" if _docs_enabled else None,
+    openapi_url="/openapi.json" if _docs_enabled else None,
 )
 
 
@@ -393,12 +398,31 @@ async def gateway_defense_middleware(request: Request, call_next):
         request.state.trace_id = trace_id
         span.set_attribute("orchestrator.trace_id", trace_id)
 
-        # Optional authentication guard for /metrics when exposed outside internal Docker network
-        if path == "/metrics" and settings.METRICS_REQUIRE_AUTH:
+        # Fail-closed authentication guard for /metrics in staging/production or when opted in
+        require_metrics_auth = bool(
+            settings.METRICS_REQUIRE_AUTH
+            or (
+                settings.APP_ENV in ("staging", "production")
+                and not settings.METRICS_ALLOW_UNAUTH_INTERNAL
+            )
+        )
+        if path == "/metrics" and require_metrics_auth:
+            token = settings.METRICS_AUTH_TOKEN.strip()
+            process_time = time.perf_counter() - start_time
+            if not token:
+                span.set_attribute("http.status_code", 503)
+                return JSONResponse(
+                    status_code=503,
+                    content={"detail": "Metrics endpoint disabled until METRICS_AUTH_TOKEN is configured."},
+                    headers={
+                        "X-Trace-Id": trace_id,
+                        "X-Process-Time-Sec": str(round(process_time, 4)),
+                        "Cache-Control": "no-store",
+                    },
+                )
             auth_header = request.headers.get("authorization", "")
-            expected = f"Bearer {settings.METRICS_AUTH_TOKEN.strip()}"
+            expected = f"Bearer {token}"
             if not hmac.compare_digest(auth_header, expected):
-                process_time = time.perf_counter() - start_time
                 span.set_attribute("http.status_code", 401)
                 return JSONResponse(
                     status_code=401,
@@ -406,6 +430,8 @@ async def gateway_defense_middleware(request: Request, call_next):
                     headers={
                         "X-Trace-Id": trace_id,
                         "X-Process-Time-Sec": str(round(process_time, 4)),
+                        "WWW-Authenticate": "Bearer",
+                        "Cache-Control": "no-store",
                     },
                 )
 
@@ -419,35 +445,54 @@ async def gateway_defense_middleware(request: Request, call_next):
         )
 
         if should_rate_limit:
-            client_ip = (
-                request.client.host
-                if request.client is not None and request.client.host
-                else "unknown"
+            fail_closed = bool(
+                settings.RATE_LIMIT_FAIL_CLOSED
+                or settings.APP_ENV in ("staging", "production")
             )
+            client_ip = get_trusted_client_ip(request)
             redis_key = f"rate_limit:{client_ip}"
             try:
-                request_count = await redis_client.incr(redis_key)
-                if request_count == 1:
-                    await redis_client.expire(redis_key, 60)
-                if request_count > settings.RATE_LIMIT_PER_MINUTE:
+                allowed, _count = await check_atomic_rate_limit(
+                    redis_client, redis_key, settings.RATE_LIMIT_PER_MINUTE, 60
+                )
+            except Exception as exc:
+                print(f"Redis rate-limit warning ({type(exc).__name__})")
+                if fail_closed:
                     process_time = time.perf_counter() - start_time
-                    span.set_attribute("http.status_code", 429)
+                    span.set_attribute("http.status_code", 503)
                     return JSONResponse(
-                        status_code=429,
-                        content={"detail": "Rate limit exceeded."},
+                        status_code=503,
+                        content={"detail": "Rate limiter unavailable."},
                         headers={
                             "X-Trace-Id": trace_id,
                             "X-Process-Time-Sec": str(round(process_time, 4)),
                         },
                     )
-            except Exception as e:
-                print(f"Redis warning: {e}")
+                allowed = True
+
+            if not allowed:
+                process_time = time.perf_counter() - start_time
+                span.set_attribute("http.status_code", 429)
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": "Rate limit exceeded."},
+                    headers={
+                        "X-Trace-Id": trace_id,
+                        "X-Process-Time-Sec": str(round(process_time, 4)),
+                        "Retry-After": "60",
+                    },
+                )
 
         response = await call_next(request)
         process_time = time.perf_counter() - start_time
         span.set_attribute("http.status_code", response.status_code)
         response.headers["X-Trace-Id"] = trace_id
         response.headers["X-Process-Time-Sec"] = str(round(process_time, 4))
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if path == "/metrics" or path.startswith("/v1/") or path.startswith(f"{settings.API_V1_STR}/"):
+            response.headers.setdefault("Cache-Control", "no-store")
         return response
 
 

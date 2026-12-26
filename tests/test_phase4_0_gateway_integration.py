@@ -81,6 +81,25 @@ class _FakeAsyncRedis:
     async def eval(self, script: str, numkeys: int, *args) -> object:
         keys = args[:numkeys]
         argv = args[numkeys:]
+        if "INCRBY" in script:
+            # _ATOMIC_RESERVE_TPM_LUA
+            k = keys[0]
+            amount = int(argv[0])
+            limit = int(argv[1])
+            current = self.counts.get(k, 0)
+            if current + amount > limit:
+                return [0, current]
+            updated = current + amount
+            self.counts[k] = updated
+            return [1, updated]
+        if "SET" in script and "delta" in script:
+            # _ATOMIC_RECONCILE_TPM_LUA
+            k = keys[0]
+            delta = int(argv[0])
+            current = self.counts.get(k, 0)
+            updated = max(0, current + delta)
+            self.counts[k] = updated
+            return updated
         if "INCR" in script and "probe_key" not in script:
             k = keys[0]
             self.counts[k] = self.counts.get(k, 0) + 1

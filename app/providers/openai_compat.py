@@ -30,7 +30,11 @@ from app.providers.base import (
     UsageMetrics,
 )
 from app.providers.pricing import PricingTable
-from app.providers.security import validate_extra_headers, validate_provider_base_url
+from app.providers.security import (
+    resolve_and_validate_provider_host,
+    validate_extra_headers,
+    validate_provider_base_url,
+)
 
 _DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap
 _HEALTH_MAX_RESPONSE_BYTES = 64 * 1024  # 64 KiB cap for /models probes
@@ -125,6 +129,7 @@ class OpenAICompatibleAdapter:
         max_retry_sleep_seconds: float = 1.0,
         max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
         health_max_response_bytes: int = _HEALTH_MAX_RESPONSE_BYTES,
+        enforce_dns_egress_check: bool = False,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         clean_id = (provider_id or "").strip().lower()
@@ -146,6 +151,10 @@ class OpenAICompatibleAdapter:
             )
 
         self.provider_id = clean_id
+        self._app_env = env
+        self._allow_http_local = bool(allow_http_local)
+        self._allowed_private_hosts = tuple(allowed_private_hosts)
+        self._enforce_dns_egress_check = bool(enforce_dns_egress_check and transport is None)
         self.base_url = validate_provider_base_url(
             base_url,
             app_env=env,
@@ -475,6 +484,26 @@ class OpenAICompatibleAdapter:
             pool=min(self._timeout.pool or req.timeout_seconds, req.timeout_seconds),
         )
 
+    async def _check_egress_dns(self) -> None:
+        if not self._enforce_dns_egress_check:
+            return
+        try:
+            await asyncio.to_thread(
+                resolve_and_validate_provider_host,
+                self.base_url,
+                app_env=self._app_env,
+                allow_http_local=self._allow_http_local,
+                allowed_private_hosts=self._allowed_private_hosts,
+            )
+        except ValueError as exc:
+            raise ProviderError(
+                ProviderErrorCode.INVALID_REQUEST,
+                "Provider destination blocked by egress policy.",
+                provider_id=self.provider_id,
+                fallback_eligible=False,
+                trips_circuit_breaker=False,
+            ) from exc
+
     async def generate(self, req: InferenceRequest) -> InferenceResponse:
         if self._closed:
             raise ProviderError(
@@ -484,6 +513,7 @@ class OpenAICompatibleAdapter:
             )
         caps = self._ensure_model_capabilities(req.model)
         self._validate_request_capabilities(req, caps)
+        await self._check_egress_dns()
         url = f"{self.base_url}/chat/completions"
         payload = self._build_payload(req, caps, stream=False)
         headers = self._build_headers()
@@ -612,6 +642,7 @@ class OpenAICompatibleAdapter:
             )
         caps = self._ensure_model_capabilities(req.model)
         self._validate_request_capabilities(req, caps)
+        await self._check_egress_dns()
         url = f"{self.base_url}/chat/completions"
         payload = self._build_payload(req, caps, stream=True)
         headers = self._build_headers()
@@ -792,6 +823,7 @@ class OpenAICompatibleAdapter:
             )
         start = time.perf_counter()
         try:
+            await self._check_egress_dns()
             async with self._client.stream(
                 "GET",
                 f"{self.base_url}/models",
