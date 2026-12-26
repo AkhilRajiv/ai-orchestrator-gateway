@@ -284,6 +284,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
+        if sys.platform == "win32":
+            # psycopg async mode requires SelectorEventLoop on Windows.
+            return asyncio.run(_run(args), loop_factory=asyncio.SelectorEventLoop)
         return asyncio.run(_run(args))
     except BootstrapError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

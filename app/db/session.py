@@ -117,8 +117,20 @@ def get_session_factory(database_url: str | None = None) -> Any:
 
 
 async def get_db_session() -> AsyncIterator[Any]:
-    """FastAPI dependency yielding an async SQLAlchemy session."""
-    factory = get_session_factory()
+    """FastAPI dependency yielding an async SQLAlchemy session.
+
+    Maps unconfigured database / missing-driver ``RuntimeError`` to HTTP ``503``
+    so auth and management routes fail cleanly instead of returning ``500``.
+    """
+    from fastapi import HTTPException
+
+    try:
+        factory = get_session_factory()
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Database/authentication store is unavailable.",
+        ) from exc
     async with factory() as session:
         try:
             yield session

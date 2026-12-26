@@ -25,6 +25,18 @@ class PostgresAuditStore:
         self._driver: Any = None
         self._last_error: Optional[str] = None
 
+    def _libpq_url(self) -> str:
+        """Converts SQLAlchemy-style dialect URLs to plain libpq URLs for sync drivers."""
+        url = (self.database_url or "").strip()
+        for prefix in ("postgresql+psycopg://", "postgresql+asyncpg://", "postgresql+psycopg2://"):
+            if url.startswith(prefix):
+                return "postgresql://" + url[len(prefix):]
+        return url
+
+    def _safe_error(self, exc: Exception) -> str:
+        """Prevents libpq connection strings or credentials from leaking in logs/status."""
+        return type(exc).__name__
+
     def _load_driver(self) -> Optional[Any]:
         if self._driver is not None:
             return self._driver
@@ -62,7 +74,7 @@ class PostgresAuditStore:
                 "detail": "Install optional psycopg[binary] (or psycopg2-binary) on D: drive to connect.",
             }
         try:
-            with driver.connect(self.database_url, connect_timeout=2) as conn:
+            with driver.connect(self._libpq_url(), connect_timeout=2) as conn:
                 with conn.cursor() as cur:
                     cur.execute("SELECT 1")
                     cur.fetchone()
@@ -74,12 +86,13 @@ class PostgresAuditStore:
                 "detail": "PostgreSQL reachable.",
             }
         except Exception as exc:
-            self._last_error = str(exc)
+            safe = self._safe_error(exc)
+            self._last_error = safe
             return {
                 "status": "disconnected",
                 "configured": True,
                 "driver": self._driver_name,
-                "detail": f"Connection failed: {exc}",
+                "detail": f"Connection failed ({safe}).",
             }
 
     def init_schema(self) -> bool:
@@ -91,14 +104,15 @@ class PostgresAuditStore:
             return False
         sql = _SCHEMA_PATH.read_text(encoding="utf-8")
         try:
-            with driver.connect(self.database_url, connect_timeout=3) as conn:
+            with driver.connect(self._libpq_url(), connect_timeout=3) as conn:
                 with conn.cursor() as cur:
                     cur.execute(sql)
                 conn.commit()
             return True
         except Exception as exc:
-            self._last_error = str(exc)
-            print(f"⚠️ [POSTGRES] Schema init skipped: {exc}")
+            safe = self._safe_error(exc)
+            self._last_error = safe
+            print(f"⚠️ [POSTGRES] Schema init skipped ({safe}).")
             return False
 
     def record_request_audit(
@@ -124,7 +138,7 @@ class PostgresAuditStore:
         if driver is None:
             return False
         try:
-            with driver.connect(self.database_url, connect_timeout=2) as conn:
+            with driver.connect(self._libpq_url(), connect_timeout=2) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -152,7 +166,7 @@ class PostgresAuditStore:
                 conn.commit()
             return True
         except Exception as exc:
-            self._last_error = str(exc)
+            self._last_error = self._safe_error(exc)
             return False
 
     def record_dlq_event(
@@ -174,7 +188,7 @@ class PostgresAuditStore:
         if driver is None:
             return False
         try:
-            with driver.connect(self.database_url, connect_timeout=2) as conn:
+            with driver.connect(self._libpq_url(), connect_timeout=2) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -197,7 +211,7 @@ class PostgresAuditStore:
                 conn.commit()
             return True
         except Exception as exc:
-            self._last_error = str(exc)
+            self._last_error = self._safe_error(exc)
             return False
 
 
