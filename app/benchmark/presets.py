@@ -30,6 +30,8 @@ def build_default_provider_presets() -> dict[str, ProviderTargetConfig]:
     """Declarative OpenAI-compatible target templates for Groq, Gemini, and OpenRouter.
 
     Notes:
+    - All cloud presets are DISABLED for live benchmarking by default
+      (``live_benchmark_enabled=False``, ``zero_cost_verified=False``) under the zero-cost policy.
     - Model IDs remain configurable via environment or JSON targets (no speculative defaults).
     - Privacy tier defaults conservatively to ``standard_no_train``; ZDR is NEVER assumed.
     - Verified pricing is left ``None`` until supplied explicitly by the operator.
@@ -56,7 +58,19 @@ def build_default_provider_presets() -> dict[str, ProviderTargetConfig]:
             ),
             pricing=None,
             display_name="Groq (OpenAI-compat)",
-            notes="Verify active model ID and account-specific rate limits in Groq Console before live runs.",
+            notes=(
+                "Disabled under zero-cost policy. Keep existing credential untouched; confirm "
+                "credential safety, active model ID, and account-specific limits in Groq Console "
+                "before any future live use."
+            ),
+            live_benchmark_enabled=False,
+            zero_cost_verified=False,
+            free_tier_notes=(
+                "Free tier requires no card for prototyping with org-level RPM/RPD/TPM/TPD caps "
+                "(console.groq.com/settings/limits is authoritative). Legacy models rotate/deprecate "
+                "frequently; do not assume llama-3.1-8b-instant is active or free without checking Console."
+            ),
+            allow_cloud_fallback=False,
         ),
         "gemini": ProviderTargetConfig(
             provider_id="gemini",
@@ -82,7 +96,18 @@ def build_default_provider_presets() -> dict[str, ProviderTargetConfig]:
             ),
             pricing=None,
             display_name="Google Gemini (OpenAI-compat)",
-            notes="Do not assume free-tier eligibility or hardcode future model IDs; confirm active GA model before live runs.",
+            notes=(
+                "Disabled under zero-cost policy. Do not assume free-tier eligibility or hardcode "
+                "future model IDs; linking Cloud billing converts the entire project to Paid Tier."
+            ),
+            live_benchmark_enabled=False,
+            zero_cost_verified=False,
+            free_tier_notes=(
+                "Free tier exists on select models with RPM/TPM/RPD caps, but unpaid prompts/outputs "
+                "are used to improve Google products (human review possible, non-deletable). Linking "
+                "a billing account removes the free allowance for the entire project."
+            ),
+            allow_cloud_fallback=False,
         ),
         "openrouter": ProviderTargetConfig(
             provider_id="openrouter",
@@ -105,9 +130,116 @@ def build_default_provider_presets() -> dict[str, ProviderTargetConfig]:
             ),
             pricing=None,
             display_name="OpenRouter (OpenAI-compat)",
-            notes="Free models may have broader data-retention policies; never send sensitive or PII prompts.",
+            notes=(
+                "Disabled under zero-cost policy. Free models may have broader data-retention "
+                "policies and daily caps; never send sensitive or PII prompts."
+            ),
+            live_benchmark_enabled=False,
+            zero_cost_verified=False,
+            free_tier_notes=(
+                ":free models and openrouter/free are $0/M tokens, but unfunded accounts (<$10 lifetime "
+                "credits) are capped at 20 RPM and 50 RPD (failed calls count toward RPD; 60-case suite "
+                "exceeds 50 RPD). Paid add-ons require positive balance; host policies may retain/train."
+            ),
+            allow_cloud_fallback=False,
         ),
     }
+
+
+def build_local_qwen_target(model_id: str | None = None) -> ProviderTargetConfig:
+    """Declarative target for the optional in-process local Qwen engine (zero cloud spend)."""
+    resolved_model = (model_id or "Qwen/Qwen2.5-1.5B-Instruct").strip()
+    return ProviderTargetConfig(
+        provider_id="local_qwen",
+        model=resolved_model,
+        adapter_type="local_inprocess",
+        base_url=None,
+        secret_env_ref=None,
+        capabilities=ProviderCapabilities(
+            supports_streaming=False,
+            supports_json_object=True,
+            supports_json_schema=False,
+            supports_tool_calling=False,
+            supports_tools_with_json_schema=False,
+            supports_usage_in_stream=False,
+            supports_reasoning_effort=False,
+            supports_system_role=True,
+            max_context_tokens=4096,
+            max_output_tokens=1024,
+            privacy_tier="local_private",
+        ),
+        pricing=None,
+        display_name="Local Qwen (in-process GPU/CPU)",
+        notes=(
+            "Optional local inference only (zero API cost, zero cloud fallback). Uses raw-text "
+            "prompting for text cases, RFC 8259 JSON directive for generic JSON cases, and preserves "
+            "the legacy gateway envelope when explicitly requested."
+        ),
+        live_benchmark_enabled=False,
+        zero_cost_verified=True,
+        free_tier_notes="Runs locally with zero external API charges.",
+        allow_cloud_fallback=False,
+    )
+
+
+def build_local_qwen_registry(
+    local_engine: Any,
+    *,
+    model_id: str | None = None,
+) -> tuple[ProviderRegistry, list[ProviderTargetConfig], PricingTable]:
+    """Wraps an already-loaded local engine with zero ML imports and zero cloud providers."""
+    from app.providers.local_engine import LocalEngineProvider
+
+    registry = ProviderRegistry()
+    pricing_table = PricingTable()
+    provider = LocalEngineProvider(
+        local_engine,
+        provider_id="local_qwen",
+        model_id=model_id,
+    )
+    registry.register(provider)
+    target = build_local_qwen_target(model_id=provider.model_id)
+    return registry, [target], pricing_table
+
+
+def try_load_local_qwen_engine(
+    *,
+    local_inference_enabled: bool,
+    local_files_only: bool = True,
+) -> Any:
+    """Lazily imports and instantiates ``LocalInferenceEngine`` only when explicitly enabled.
+
+    Preserves CPU-first compatibility: never imports torch/transformers unless
+    ``local_inference_enabled=True``. Enforces offline-only cache loading when
+    ``local_files_only=True``. Never falls back to external cloud providers.
+    """
+    if not local_inference_enabled:
+        raise RuntimeError(
+            "Local inference is disabled (LOCAL_INFERENCE_ENABLED=false). "
+            "Enable it explicitly to run --mode local; no cloud fallback will occur."
+        )
+    if local_files_only:
+        from app.config import settings
+
+        os.environ.setdefault("HF_HOME", settings.HF_HOME_DEFAULT)
+        os.environ.setdefault("TORCH_HOME", settings.TORCH_HOME_DEFAULT)
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    try:
+        from app.local_ml import LocalInferenceEngine
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Optional local ML dependencies are unavailable ({type(exc).__name__}). "
+            "No cloud fallback will occur."
+        ) from exc
+    import inspect
+
+    params = inspect.signature(LocalInferenceEngine.__init__).parameters
+    if "local_files_only" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        return LocalInferenceEngine(local_files_only=local_files_only)
+    return LocalInferenceEngine()
 
 
 def load_targets_from_json(path: str | Path) -> list[ProviderTargetConfig]:
@@ -139,11 +271,18 @@ def load_targets_from_json(path: str | Path) -> list[ProviderTargetConfig]:
                 ),
                 currency=str(pricing_raw.get("currency", "USD")),
             )
+        adapter_type = str(entry.get("adapter_type", "openai_compat")).strip()
+        if adapter_type not in ("openai_compat", "mock", "local_inprocess"):
+            raise ValueError(f"Unsupported adapter_type: {adapter_type!r}")
+        provider_id = str(entry["provider_id"]).strip().lower()
+        model = str(entry["model"]).strip()
+        if not provider_id or not model:
+            raise ValueError("Each target entry must specify non-empty 'provider_id' and 'model'.")
         targets.append(
             ProviderTargetConfig(
-                provider_id=str(entry["provider_id"]).strip().lower(),
-                model=str(entry["model"]).strip(),
-                adapter_type=str(entry.get("adapter_type", "openai_compat")),
+                provider_id=provider_id,
+                model=model,
+                adapter_type=adapter_type,
                 base_url=entry.get("base_url"),
                 secret_env_ref=env_ref,
                 capabilities=caps,
@@ -151,6 +290,10 @@ def load_targets_from_json(path: str | Path) -> list[ProviderTargetConfig]:
                 extra_headers=dict(entry.get("extra_headers") or {}),
                 display_name=str(entry.get("display_name", "")),
                 notes=str(entry.get("notes", "")),
+                live_benchmark_enabled=bool(entry.get("live_benchmark_enabled", False)),
+                zero_cost_verified=bool(entry.get("zero_cost_verified", False)),
+                free_tier_notes=str(entry.get("free_tier_notes", "")),
+                allow_cloud_fallback=bool(entry.get("allow_cloud_fallback", False)),
             )
         )
     return targets

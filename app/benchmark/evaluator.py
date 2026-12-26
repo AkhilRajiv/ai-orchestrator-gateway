@@ -7,11 +7,17 @@ Never uses subjective LLM-as-judge calls as the primary evaluation mechanism.
 from __future__ import annotations
 
 import ast
+import json
+import math
 import re
 from typing import Any
 
 from app.benchmark.models import BenchmarkCase, CheckResult, JsonValidationSpec
 from app.guardrail import OutputGuardrail
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant rejected: {token}")
 
 
 def _matches_type(value: Any, expected_type: str) -> bool:
@@ -20,7 +26,11 @@ def _matches_type(value: Any, expected_type: str) -> bool:
     if expected_type == "int":
         return isinstance(value, int) and not isinstance(value, bool)
     if expected_type == "float":
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+        )
     if expected_type == "str":
         return isinstance(value, str)
     if expected_type == "list":
@@ -90,6 +100,21 @@ def _check_json_spec(parsed: dict[str, Any], spec: JsonValidationSpec) -> list[C
                 detail=f"expected {expected!r}" if not ok else "ok",
             )
         )
+    if spec.no_extra_keys:
+        allowed_keys = (
+            set(spec.required_keys)
+            | set(spec.field_types)
+            | set(spec.enum_values)
+            | set(spec.exact_values)
+        )
+        extras = sorted(k for k in parsed if k not in allowed_keys)
+        checks.append(
+            CheckResult(
+                name="json_no_extra_keys",
+                passed=not extras,
+                detail="ok" if not extras else f"unexpected={extras}",
+            )
+        )
     return checks
 
 
@@ -128,11 +153,9 @@ def evaluate_response(
     parsed_obj: dict[str, Any] | None = None
     if json_expected:
         if criteria.must_parse_json_only:
-            # Strict mode: no surrounding prose or markdown fences allowed.
+            # Strict mode: no surrounding prose, markdown fences, or NaN/Infinity constants.
             try:
-                import json as _json
-
-                loaded = _json.loads(raw.strip())
+                loaded = json.loads(raw.strip(), parse_constant=_reject_json_constant)
                 ok = isinstance(loaded, dict)
                 parsed_obj = loaded if ok else None
             except Exception:
@@ -184,12 +207,17 @@ def evaluate_response(
 
     flags = 0 if criteria.case_sensitive else re.IGNORECASE
     for pattern in criteria.regex_patterns:
-        matched = bool(re.search(pattern, raw, flags))
+        try:
+            matched = bool(re.search(pattern, raw, flags))
+            detail = "ok" if matched else "regex did not match"
+        except re.error:
+            matched = False
+            detail = "invalid regex pattern"
         checks.append(
             CheckResult(
                 f"regex:{pattern[:32]}",
                 matched,
-                "ok" if matched else "regex did not match",
+                detail,
             )
         )
 
@@ -221,16 +249,35 @@ def evaluate_response(
             )
         )
 
-    if criteria.must_be_valid_python:
+    if criteria.must_be_valid_python or criteria.required_python_defs:
         code = _extract_python_code(raw)
+        parsed_ast: ast.Module | None = None
         try:
-            ast.parse(code)
+            parsed_ast = ast.parse(code)
             py_ok = bool(code.strip())
             detail = "ok" if py_ok else "empty code"
         except SyntaxError as exc:
             py_ok = False
             detail = f"SyntaxError line {exc.lineno}"
         checks.append(CheckResult("valid_python", py_ok, detail))
+        if criteria.required_python_defs:
+            defined_names = (
+                {
+                    node.name
+                    for node in ast.walk(parsed_ast)
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                }
+                if parsed_ast is not None
+                else set()
+            )
+            missing_defs = [name for name in criteria.required_python_defs if name not in defined_names]
+            checks.append(
+                CheckResult(
+                    "python_required_defs",
+                    bool(parsed_ast is not None and not missing_defs),
+                    "ok" if (parsed_ast is not None and not missing_defs) else f"missing={missing_defs}",
+                )
+            )
 
     is_correct = all(c.passed for c in checks)
     return is_correct, json_valid, checks

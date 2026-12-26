@@ -25,6 +25,63 @@ from app.providers.base import (
 )
 
 
+_GENERIC_JSON_DIRECTIVE = (
+    "Respond ONLY with a valid RFC 8259 JSON object matching the user's requested keys, "
+    "types, and values. Do NOT wrap your output in markdown code fences or add extra text."
+)
+
+
+def _supports_param(fn: Any, param_name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return param_name in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _resolve_local_json_directive(
+    context: str,
+    response_format_type: str,
+    supports_json_mode: bool,
+) -> tuple[str, bool]:
+    """Selects legacy JSON envelope mode vs raw-text vs generic JSON directive."""
+    if response_format_type in ("json_object", "json_schema"):
+        # Preserve legacy gateway AIStructuredOutput envelope when explicitly targeted.
+        if "intent_category" in context and "confidence_score" in context:
+            return context, True
+        if supports_json_mode:
+            combined = f"{context}\n\n{_GENERIC_JSON_DIRECTIVE}".strip() if context else _GENERIC_JSON_DIRECTIVE
+            return combined, False
+        return context, True
+    return context, False
+
+
+def _extract_valid_usage_dict(raw_usage: Any) -> dict[str, int] | None:
+    if not isinstance(raw_usage, dict):
+        return None
+    prompt_t = raw_usage.get("prompt_tokens")
+    comp_t = raw_usage.get("completion_tokens")
+    if (
+        isinstance(prompt_t, int)
+        and not isinstance(prompt_t, bool)
+        and prompt_t >= 0
+        and isinstance(comp_t, int)
+        and not isinstance(comp_t, bool)
+        and comp_t >= 0
+    ):
+        total_t = raw_usage.get("total_tokens")
+        if not (isinstance(total_t, int) and not isinstance(total_t, bool) and total_t >= prompt_t + comp_t):
+            total_t = prompt_t + comp_t
+        return {
+            "prompt_tokens": prompt_t,
+            "completion_tokens": comp_t,
+            "total_tokens": total_t,
+        }
+    return None
+
+
 def _messages_to_context_prompt_history(
     req: InferenceRequest,
 ) -> tuple[str, str, list[dict[str, str]]]:
@@ -83,21 +140,47 @@ class LocalEngineProvider:
         context: str,
         prompt: str,
         conversation_history: list[dict[str, str]],
-    ) -> tuple[str, Any, bool]:
+        *,
+        response_format_type: str = "text",
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+    ) -> tuple[str, Any, bool, dict[str, int] | None]:
         fn = getattr(self._engine, "generate_with_status", None)
-        if fn is not None:
+        use_status = fn is not None
+        callable_fn = fn if use_status else self._engine.generate
+
+        supports_json_mode = _supports_param(callable_fn, "json_mode")
+        effective_context, effective_json_mode = _resolve_local_json_directive(
+            context, response_format_type, supports_json_mode
+        )
+
+        kwargs: dict[str, Any] = {}
+        if _supports_param(callable_fn, "conversation_history"):
+            kwargs["conversation_history"] = conversation_history
+        if max_tokens is not None and _supports_param(callable_fn, "max_new_tokens"):
+            kwargs["max_new_tokens"] = int(max_tokens)
+        if supports_json_mode:
+            kwargs["json_mode"] = effective_json_mode
+        if temperature is not None and _supports_param(callable_fn, "temperature"):
+            kwargs["temperature"] = float(temperature)
+
+        # Clear any stale usage before invoking so failed or legacy calls never reuse prior counts.
+        if hasattr(self._engine, "last_usage"):
             try:
-                params = inspect.signature(fn).parameters
-                supports_history = "conversation_history" in params or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                )
-            except (TypeError, ValueError):
-                supports_history = False
-            if supports_history:
-                return fn(context, prompt, conversation_history=conversation_history)
-            return fn(context, prompt)
-        raw_text, transition_scores = self._engine.generate(context, prompt)
-        return raw_text, transition_scores, False
+                self._engine.last_usage = None
+            except Exception:
+                pass
+
+        if use_status:
+            raw_text, transition_scores, was_truncated = callable_fn(
+                effective_context, prompt, **kwargs
+            )
+        else:
+            raw_text, transition_scores = callable_fn(effective_context, prompt, **kwargs)
+            was_truncated = False
+
+        reported_usage = _extract_valid_usage_dict(getattr(self._engine, "last_usage", None))
+        return raw_text, transition_scores, bool(was_truncated), reported_usage
 
     async def generate(self, req: InferenceRequest) -> InferenceResponse:
         if self._closed or self._engine is None:
@@ -108,10 +191,17 @@ class LocalEngineProvider:
             )
 
         context, prompt, history = _messages_to_context_prompt_history(req)
+        fmt_type = req.response_format.type if req.response_format is not None else "text"
         start = time.perf_counter()
         try:
-            raw_text, transition_scores, was_truncated = await asyncio.to_thread(
-                self._invoke_sync, context, prompt, history
+            raw_text, transition_scores, was_truncated, reported_usage = await asyncio.to_thread(
+                self._invoke_sync,
+                context,
+                prompt,
+                history,
+                response_format_type=fmt_type,
+                max_tokens=req.max_tokens,
+                temperature=req.temperature,
             )
         except Exception as exc:
             raise ProviderError(
@@ -121,7 +211,7 @@ class LocalEngineProvider:
             ) from exc
 
         latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
-        usage = self.normalize_usage(None, req, raw_text)
+        usage = self.normalize_usage(reported_usage, req, raw_text)
         return InferenceResponse(
             content=raw_text,
             provider_id=self.provider_id,
@@ -187,6 +277,16 @@ class LocalEngineProvider:
         req: InferenceRequest,
         output_text: str,
     ) -> UsageMetrics:
+        valid = _extract_valid_usage_dict(raw_usage)
+        if valid is not None:
+            return UsageMetrics(
+                prompt_tokens=valid["prompt_tokens"],
+                completion_tokens=valid["completion_tokens"],
+                cached_tokens=0,
+                total_tokens=valid["total_tokens"],
+                estimated=False,
+                estimated_cost_usd=None,
+            )
         prompt_chars = sum(len(m.content) for m in req.messages)
         prompt_t = max(1, (prompt_chars + 3) // 4) if prompt_chars else 0
         completion_t = max(1, (len(output_text) + 3) // 4) if output_text else 0

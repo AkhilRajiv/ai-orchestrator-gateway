@@ -16,8 +16,10 @@ from app.benchmark.dataset import load_dataset
 from app.benchmark.models import BenchmarkRunConfig, ProviderTargetConfig
 from app.benchmark.presets import (
     build_default_provider_presets,
+    build_local_qwen_registry,
     build_offline_mock_registry,
     load_targets_from_json,
+    try_load_local_qwen_engine,
 )
 from app.benchmark.report import (
     compare_reports,
@@ -25,6 +27,7 @@ from app.benchmark.report import (
     write_report_files,
 )
 from app.benchmark.runner import run_benchmark
+from app.config import settings
 from app.providers.openai_compat import OpenAICompatibleAdapter
 from app.providers.pricing import PricingTable
 from app.providers.registry import ProviderRegistry
@@ -37,9 +40,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--mode",
-        choices=("offline", "live"),
+        choices=("offline", "local", "live"),
         default="offline",
-        help="Execution mode (default: offline using deterministic MockProvider).",
+        help="Execution mode (default: offline using deterministic MockProvider; zero network/spend).",
     )
     parser.add_argument(
         "--confirm-live",
@@ -61,6 +64,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=None,
         help="Optional maximum number of cases to run per provider.",
+    )
+    parser.add_argument(
+        "--per-category-limit",
+        type=int,
+        default=None,
+        help="Optional maximum number of cases to sample per category (e.g. 1 for a 6-case smoke run).",
     )
     parser.add_argument(
         "--providers",
@@ -123,20 +132,43 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def _build_live_registry(
     targets: list[ProviderTargetConfig],
     config: BenchmarkRunConfig,
-) -> tuple[ProviderRegistry, list[ProviderTargetConfig], PricingTable]:
+) -> tuple[ProviderRegistry, list[ProviderTargetConfig], PricingTable, list[str]]:
     registry = ProviderRegistry()
     pricing = PricingTable()
     ready_targets: list[ProviderTargetConfig] = []
+    warnings: list[str] = []
 
     for target in targets:
         if target.adapter_type != "openai_compat" or not target.base_url:
+            warnings.append(
+                f"WARNING: Target '{target.provider_id}' skipped — unsupported adapter_type "
+                f"({target.adapter_type!r}) or missing base_url."
+            )
+            continue
+        if not target.live_benchmark_enabled:
+            warnings.append(
+                f"BLOCKED: Provider '{target.provider_id}' ({target.model}) is disabled for live "
+                "benchmarking (live_benchmark_enabled=False; zero-cost policy)."
+            )
+            continue
+        if config.zero_cost_policy and not target.zero_cost_verified:
+            warnings.append(
+                f"BLOCKED: Provider '{target.provider_id}' ({target.model}) is not verified as "
+                "zero-cost (zero_cost_verified=False; zero-cost policy)."
+            )
             continue
         if target.model.startswith("SET_ACTIVE_"):
-            raise ValueError(
-                f"Target '{target.provider_id}' requires an active model ID before live benchmarking."
+            warnings.append(
+                f"BLOCKED: Provider '{target.provider_id}' requires an active model ID "
+                f"(placeholder {target.model!r})."
             )
+            continue
         api_key = resolve_secret_from_env(target.secret_env_ref)
         if target.secret_env_ref and not api_key:
+            warnings.append(
+                f"WARNING: Provider '{target.provider_id}' unavailable — credential env ref "
+                f"'{target.secret_env_ref}' is unset or empty."
+            )
             continue
         if target.pricing is not None:
             pricing.register(target.provider_id, target.model, target.pricing)
@@ -148,12 +180,12 @@ def _build_live_registry(
             pricing_table=pricing,
             extra_headers=target.extra_headers,
             read_timeout=config.timeout_seconds,
-            max_retries=config.max_retries,
+            max_retries=0,  # Strictly zero retries in live benchmark mode (zero-cost safeguard).
         )
         registry.register(adapter)
         ready_targets.append(target)
 
-    return registry, ready_targets, pricing
+    return registry, ready_targets, pricing, warnings
 
 
 async def _async_main(args: argparse.Namespace) -> int:
@@ -166,7 +198,12 @@ async def _async_main(args: argparse.Namespace) -> int:
         return 2
 
     cats = {c.strip() for c in args.categories.split(",") if c.strip()} or None
-    cases, ds_meta = load_dataset(args.dataset, categories=cats, limit=args.limit)
+    cases, ds_meta = load_dataset(
+        args.dataset,
+        categories=cats,
+        limit=args.limit,
+        per_category_limit=args.per_category_limit,
+    )
     zdr_approved = tuple(p.strip().lower() for p in args.zdr_approved.split(",") if p.strip())
 
     config = BenchmarkRunConfig(
@@ -175,15 +212,34 @@ async def _async_main(args: argparse.Namespace) -> int:
         concurrency=args.concurrency,
         max_requests_per_provider=max(1, len(cases)),
         timeout_seconds=args.timeout,
+        max_retries=0,
         delay_between_requests_seconds=args.delay,
         allow_pii_prompts=False,
+        allow_external_fallback=False,
+        zero_cost_policy=True,
         zdr_approved_providers=zdr_approved,
         dataset_version=ds_meta["dataset_version"],
         dataset_path=ds_meta["source_file"],
     )
 
+    warnings: list[str] = []
     if args.mode == "offline":
         registry, targets, pricing = build_offline_mock_registry(cases)
+    elif args.mode == "local":
+        if args.concurrency != 1:
+            print(
+                "NOTE: Local in-process GPU generation is single-flight; proceeding safely with serialized lock.",
+                file=sys.stderr,
+            )
+        try:
+            local_engine = try_load_local_qwen_engine(
+                local_inference_enabled=bool(settings.LOCAL_INFERENCE_ENABLED),
+                local_files_only=True,
+            )
+        except Exception as exc:
+            print(f"UNAVAILABLE: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 2
+        registry, targets, pricing = build_local_qwen_registry(local_engine)
     else:
         if args.targets:
             selected = load_targets_from_json(args.targets)
@@ -201,7 +257,15 @@ async def _async_main(args: argparse.Namespace) -> int:
                 print(f"ERROR: Unknown provider preset(s): {unknown}", file=sys.stderr)
                 return 2
             selected = [presets[p] for p in wanted]
-        registry, targets, pricing = _build_live_registry(selected, config)
+        registry, targets, pricing, warnings = _build_live_registry(selected, config)
+        for warning in warnings:
+            print(warning, file=sys.stderr)
+        if not targets:
+            print(
+                "REFUSED: No live provider targets are enabled or eligible under zero-cost policy.",
+                file=sys.stderr,
+            )
+            return 2
 
     try:
         report = await run_benchmark(
@@ -212,6 +276,7 @@ async def _async_main(args: argparse.Namespace) -> int:
             pricing_table=pricing,
             dataset_metadata=ds_meta,
             live_confirmed=(args.mode == "live" and args.confirm_live),
+            initial_warnings=warnings,
         )
     finally:
         await registry.close_all()

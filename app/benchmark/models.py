@@ -43,6 +43,7 @@ class JsonValidationSpec(BaseModel):
     )
     enum_values: dict[str, tuple[Any, ...]] = Field(default_factory=dict)
     exact_values: dict[str, Any] = Field(default_factory=dict)
+    no_extra_keys: bool = False
 
 
 class EvaluationCriteria(BaseModel):
@@ -63,6 +64,7 @@ class EvaluationCriteria(BaseModel):
     must_parse_json_only: bool = False
     json_spec: JsonValidationSpec | None = None
     must_be_valid_python: bool = False
+    required_python_defs: tuple[str, ...] = ()
 
 
 class BenchmarkCase(BaseModel):
@@ -94,7 +96,7 @@ class ProviderTargetConfig:
 
     provider_id: str
     model: str
-    adapter_type: Literal["openai_compat", "mock"] = "openai_compat"
+    adapter_type: Literal["openai_compat", "mock", "local_inprocess"] = "openai_compat"
     base_url: str | None = None
     secret_env_ref: str | None = None
     capabilities: ProviderCapabilities = field(default_factory=ProviderCapabilities)
@@ -102,12 +104,18 @@ class ProviderTargetConfig:
     extra_headers: dict[str, str] = field(default_factory=dict)
     display_name: str = ""
     notes: str = ""
+    live_benchmark_enabled: bool = False
+    zero_cost_verified: bool = False
+    free_tier_notes: str = ""
+    allow_cloud_fallback: bool = False
 
     def __repr__(self) -> str:
         return (
             f"ProviderTargetConfig(provider_id={self.provider_id!r}, model={self.model!r}, "
             f"adapter_type={self.adapter_type!r}, base_url={self.base_url!r}, "
-            f"secret_env_ref={self.secret_env_ref!r}, privacy_tier={self.capabilities.privacy_tier!r})"
+            f"secret_env_ref={self.secret_env_ref!r}, privacy_tier={self.capabilities.privacy_tier!r}, "
+            f"live_benchmark_enabled={self.live_benchmark_enabled!r}, "
+            f"zero_cost_verified={self.zero_cost_verified!r})"
         )
 
 
@@ -115,7 +123,7 @@ class ProviderTargetConfig:
 class BenchmarkRunConfig:
     """Execution parameters governing safety, concurrency, and reproducibility."""
 
-    mode: Literal["offline", "live"] = "offline"
+    mode: Literal["offline", "local", "live"] = "offline"
     stream: bool = True
     concurrency: int = 1
     max_requests_per_provider: int = 60
@@ -123,6 +131,8 @@ class BenchmarkRunConfig:
     max_retries: int = 0
     delay_between_requests_seconds: float = 0.0
     allow_pii_prompts: bool = False
+    allow_external_fallback: bool = False
+    zero_cost_policy: bool = True
     zdr_approved_providers: tuple[str, ...] = ()
     dataset_version: str = "1.0"
     dataset_path: str = ""
@@ -136,6 +146,14 @@ class BenchmarkRunConfig:
             raise ValueError("timeout_seconds must be in (0, 300].")
         if self.max_retries < 0 or self.max_retries > 2:
             raise ValueError("max_retries must be between 0 and 2.")
+        if self.mode == "live" and self.max_retries != 0:
+            raise ValueError(
+                "max_retries must be 0 in live benchmark mode (zero-cost safeguard)."
+            )
+        if self.mode in ("offline", "local") and self.allow_external_fallback:
+            raise ValueError(
+                "allow_external_fallback must be False in offline and local benchmark modes."
+            )
         if self.delay_between_requests_seconds < 0.0:
             raise ValueError("delay_between_requests_seconds must be >= 0.")
 
@@ -249,19 +267,24 @@ class ProviderSummary:
     declared_capabilities: dict[str, Any]
     missing_capabilities: tuple[str, ...]
     notes: str = ""
+    result_kind: Literal["mock_fixture", "local_model", "live_provider"] = "mock_fixture"
+    is_mock: bool = False
 
 
 @dataclass(frozen=True)
 class BenchmarkReport:
     schema_version: str
     generated_at: str
-    mode: Literal["offline", "live"]
+    mode: Literal["offline", "local", "live"]
     environment: dict[str, Any]
     config: dict[str, Any]
     dataset_summary: dict[str, Any]
     summaries: tuple[ProviderSummary, ...]
     recommendations: dict[str, Any]
     results: tuple[CaseResult, ...]
+    contains_mock_results: bool = False
+    mock_only: bool = False
+    warnings: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

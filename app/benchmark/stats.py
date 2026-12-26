@@ -92,8 +92,18 @@ def _missing_capabilities(caps_dict: dict[str, Any]) -> tuple[str, ...]:
 def aggregate_provider_results(
     target: ProviderTargetConfig,
     results: list[CaseResult],
+    *,
+    result_kind: str | None = None,
 ) -> ProviderSummary:
     """Aggregates raw normalized ``CaseResult`` items for one provider/model pair."""
+    if result_kind is None:
+        if target.adapter_type == "mock":
+            result_kind = "mock_fixture"
+        elif target.adapter_type == "local_inprocess":
+            result_kind = "local_model"
+        else:
+            result_kind = "live_provider"
+    is_mock = result_kind == "mock_fixture"
     total = len(results)
     successes = [r for r in results if r.status == "success"]
     failures = [r for r in results if r.status == "error"]
@@ -237,6 +247,8 @@ def aggregate_provider_results(
         declared_capabilities=caps_dict,
         missing_capabilities=_missing_capabilities(caps_dict),
         notes=target.notes,
+        result_kind=result_kind,
+        is_mock=is_mock,
     )
 
 
@@ -261,9 +273,16 @@ def build_tradeoff_recommendations(
     fewer than two providers, or lacking sufficient completed samples.
     """
     notes: list[str] = []
-    if mode == "offline":
+    contains_mock = any(s.is_mock for s in summaries)
+    mock_only = bool(summaries) and all(s.is_mock for s in summaries)
+    if mode == "offline" or contains_mock:
         notes.append(
-            "Offline mock run only: measurements verify pipeline mechanics, NOT real provider performance."
+            "MOCK FIXTURE RESULTS — measurements validate pipeline mechanics (streaming, parsing, "
+            "errors, timeouts, cost math), NOT real LLM quality, latency, throughput, or pricing."
+        )
+    if mode == "local":
+        notes.append(
+            "Local in-process inference run: zero external API spend, zero cloud fallback."
         )
     if len(summaries) < 2:
         notes.append("Fewer than two providers evaluated; comparative ranking is unavailable.")
@@ -279,7 +298,12 @@ def build_tradeoff_recommendations(
         )
 
     evidence_sufficient = bool(
-        mode == "live" and len(summaries) >= 2 and not low_sample
+        mode == "live" and not contains_mock and len(summaries) >= 2 and not low_sample
+    )
+    ranking_basis = (
+        "mock_fixture_pipeline_check"
+        if mock_only
+        else ("mixed_mock_and_real" if contains_mock else ("local_model" if mode == "local" else "live_provider"))
     )
 
     reliability_vals = [
@@ -328,6 +352,10 @@ def build_tradeoff_recommendations(
 
     return {
         "evidence_sufficient": evidence_sufficient,
+        "contains_mock_results": contains_mock,
+        "mock_only": mock_only,
+        "real_model_comparison_allowed": evidence_sufficient,
+        "ranking_basis": ranking_basis,
         "overall_winner": None,  # Deliberately never collapses trade-offs into one winner
         "production_routing_modified": False,
         "dimensions": {

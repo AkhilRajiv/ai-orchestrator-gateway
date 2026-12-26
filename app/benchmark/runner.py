@@ -12,6 +12,7 @@ Safety invariants:
 from __future__ import annotations
 
 import asyncio
+import os
 import platform
 import subprocess
 import sys
@@ -39,6 +40,7 @@ from app.providers.base import (
     is_pii_allowed_for_provider,
     redact_secrets,
 )
+from app.providers.openai_compat import OpenAICompatibleAdapter
 from app.providers.pricing import PricingTable, estimate_cost_usd
 from app.providers.registry import ProviderRegistry
 
@@ -272,6 +274,92 @@ async def _run_single_case(
     )
 
 
+def _read_device_mem_info_mb(torch_mod: Any) -> tuple[float | None, float | None]:
+    mem_get_info = getattr(torch_mod.cuda, "mem_get_info", None)
+    if mem_get_info is None:
+        return None, None
+    try:
+        free_b, total_b = mem_get_info(0)
+        return round(free_b / (1024 * 1024), 1), round(total_b / (1024 * 1024), 1)
+    except Exception:
+        return None, None
+
+
+def _collect_local_runtime_info(
+    registry: ProviderRegistry,
+    targets: list[ProviderTargetConfig],
+    *,
+    stage_cuda_before: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Captures hardware/memory/inference config without importing torch if absent."""
+    info: dict[str, Any] = {
+        "cpu_count": os.cpu_count(),
+        "local_files_only": os.environ.get("HF_HUB_OFFLINE") == "1",
+        "models": [],
+    }
+    for target in targets:
+        provider = registry.get(target.provider_id)
+        engine = getattr(provider, "engine", None)
+        if engine is not None:
+            info["models"].append({
+                "provider_id": target.provider_id,
+                "model_id": getattr(engine, "model_id", target.model),
+                "device": getattr(engine, "device", "unknown"),
+                "dtype": getattr(engine, "dtype", None),
+                "max_context_tokens": getattr(engine, "max_context_tokens", None),
+                "local_files_only": getattr(engine, "local_files_only", None),
+                "output_scores_enabled": getattr(engine, "last_output_scores_enabled", None),
+            })
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        info["torch_version"] = getattr(torch_mod, "__version__", None)
+        try:
+            if torch_mod.cuda.is_available():
+                props = torch_mod.cuda.get_device_properties(0)
+                total_vram_mb = round(props.total_memory / (1024 * 1024), 1)
+                dev_free_after, dev_total_mb = _read_device_mem_info_mb(torch_mod)
+                max_reserved_fn = getattr(torch_mod.cuda, "max_memory_reserved", None)
+                peak_reserved_mb = (
+                    round(max_reserved_fn(0) / (1024 * 1024), 1)
+                    if max_reserved_fn is not None
+                    else None
+                )
+                cuda_info: dict[str, Any] = {
+                    "device_name": torch_mod.cuda.get_device_name(0),
+                    "total_vram_mb": total_vram_mb,
+                    "device_total_vram_mb": dev_total_mb if dev_total_mb is not None else total_vram_mb,
+                    "device_free_after_mb": dev_free_after,
+                    "allocated_after_mb": round(torch_mod.cuda.memory_allocated(0) / (1024 * 1024), 1),
+                    "reserved_after_mb": round(torch_mod.cuda.memory_reserved(0) / (1024 * 1024), 1),
+                    "peak_allocated_mb": round(torch_mod.cuda.max_memory_allocated(0) / (1024 * 1024), 1),
+                    "peak_reserved_mb": peak_reserved_mb,
+                }
+                if stage_cuda_before is not None:
+                    cuda_info.update(stage_cuda_before)
+                info["cuda"] = cuda_info
+        except Exception:
+            pass
+    return info
+
+
+def _snapshot_cuda_before() -> dict[str, Any] | None:
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return None
+    try:
+        if not torch_mod.cuda.is_available():
+            return None
+        torch_mod.cuda.reset_peak_memory_stats(0)
+        dev_free_before, _dev_total = _read_device_mem_info_mb(torch_mod)
+        return {
+            "allocated_before_mb": round(torch_mod.cuda.memory_allocated(0) / (1024 * 1024), 1),
+            "reserved_before_mb": round(torch_mod.cuda.memory_reserved(0) / (1024 * 1024), 1),
+            "device_free_before_mb": dev_free_before,
+        }
+    except Exception:
+        return None
+
+
 async def run_benchmark(
     registry: ProviderRegistry,
     targets: list[ProviderTargetConfig],
@@ -281,22 +369,86 @@ async def run_benchmark(
     pricing_table: PricingTable | None = None,
     dataset_metadata: dict[str, Any] | None = None,
     live_confirmed: bool = False,
+    initial_warnings: list[str] | tuple[str, ...] = (),
 ) -> BenchmarkReport:
-    """Executes benchmark cases across configured targets and returns a ``BenchmarkReport``."""
-    if config.mode == "live" and not live_confirmed:
-        raise PermissionError(
-            "Live benchmarking is disabled by default. Pass live_confirmed=True (--confirm-live) "
-            "to explicitly authorize live provider requests."
-        )
+    """Executes benchmark cases across configured targets and returns a ``BenchmarkReport``.
+
+    Safety guarantees:
+    - Offline mode permits mock targets only (never invokes ``OpenAICompatibleAdapter``).
+    - Local mode permits ``local_inprocess`` targets only (never falls back to cloud).
+    - Live mode requires ``live_confirmed=True``, enforces ``max_retries == 0``, and skips
+      any cloud target whose ``live_benchmark_enabled`` is False (or unverified under
+      ``zero_cost_policy=True``) with an explicit warning.
+    """
+    if config.mode == "live":
+        if not live_confirmed:
+            raise PermissionError(
+                "Live benchmarking is disabled by default. Pass live_confirmed=True (--confirm-live) "
+                "to explicitly authorize live provider requests."
+            )
+        if config.max_retries != 0:
+            raise ValueError(
+                "max_retries must be 0 in live benchmark mode (zero-cost safeguard)."
+            )
 
     bounded_cases = cases[: config.max_requests_per_provider]
     zdr_approved = frozenset(p.strip().lower() for p in config.zdr_approved_providers if p.strip())
     all_results: list[CaseResult] = []
     summaries = []
+    warnings: list[str] = [redact_secrets(str(w)) for w in initial_warnings if str(w).strip()]
+    cuda_before = _snapshot_cuda_before() if config.mode == "local" else None
 
     for target in targets:
         provider = registry.get(target.provider_id)
-        if provider is None:
+
+        if config.mode == "offline":
+            if target.adapter_type != "mock" or isinstance(provider, OpenAICompatibleAdapter):
+                raise PermissionError(
+                    f"Offline benchmark mode blocks non-mock target '{target.provider_id}' "
+                    f"(adapter_type={target.adapter_type!r}); zero external calls permitted."
+                )
+        elif config.mode == "local":
+            if target.adapter_type != "local_inprocess" or isinstance(provider, OpenAICompatibleAdapter):
+                raise PermissionError(
+                    f"Local benchmark mode blocks non-local target '{target.provider_id}' "
+                    f"(adapter_type={target.adapter_type!r}); cloud fallback is prohibited."
+                )
+
+        skip_reason: str | None = None
+        if config.mode == "live" and not target.live_benchmark_enabled:
+            warnings.append(
+                f"BLOCKED: Provider '{target.provider_id}' ({target.model}) is disabled for live "
+                "benchmarking (live_benchmark_enabled=False; zero-cost policy)."
+            )
+            skip_reason = "live_benchmark_disabled_zero_cost"
+        elif config.mode == "live" and config.zero_cost_policy and not target.zero_cost_verified:
+            warnings.append(
+                f"BLOCKED: Provider '{target.provider_id}' ({target.model}) is not verified as "
+                "zero-cost (zero_cost_verified=False; zero-cost policy)."
+            )
+            skip_reason = "zero_cost_not_verified"
+        elif provider is None:
+            if config.mode == "local":
+                warnings.append(
+                    f"WARNING: Local provider '{target.provider_id}' is unavailable; "
+                    "skipping without cloud fallback."
+                )
+                skip_reason = "local_engine_unavailable"
+            else:
+                warnings.append(
+                    f"WARNING: Provider '{target.provider_id}' ({target.model}) is unavailable "
+                    "or not registered; skipping without fallback."
+                )
+                skip_reason = "provider_not_registered"
+
+        if target.adapter_type == "mock":
+            result_kind = "mock_fixture"
+        elif target.adapter_type == "local_inprocess":
+            result_kind = "local_model"
+        else:
+            result_kind = "live_provider"
+
+        if skip_reason is not None or provider is None:
             provider_results = [
                 CaseResult(
                     provider_id=target.provider_id,
@@ -305,7 +457,7 @@ async def run_benchmark(
                     category=case.category,
                     difficulty=case.difficulty,
                     status="skipped",
-                    skipped_reason="provider_not_registered",
+                    skipped_reason=skip_reason or "provider_not_registered",
                 )
                 for case in bounded_cases
             ]
@@ -326,14 +478,22 @@ async def run_benchmark(
             )
 
         all_results.extend(provider_results)
-        summaries.append(aggregate_provider_results(target, provider_results))
+        summaries.append(
+            aggregate_provider_results(target, provider_results, result_kind=result_kind)
+        )
 
     recommendations = build_tradeoff_recommendations(summaries, mode=config.mode)
+    contains_mock_results = any(s.is_mock for s in summaries)
+    mock_only = bool(summaries) and all(s.is_mock for s in summaries)
     env_info: dict[str, Any] = {
         "python_version": sys.version.split()[0],
         "platform": platform.platform(),
         "git_sha": _detect_git_sha(),
     }
+    if config.mode == "local":
+        env_info["local_runtime"] = _collect_local_runtime_info(
+            registry, targets, stage_cuda_before=cuda_before
+        )
     config_dict = {
         "mode": config.mode,
         "stream": config.stream,
@@ -343,6 +503,8 @@ async def run_benchmark(
         "max_retries": config.max_retries,
         "delay_between_requests_seconds": config.delay_between_requests_seconds,
         "allow_pii_prompts": config.allow_pii_prompts,
+        "allow_external_fallback": config.allow_external_fallback,
+        "zero_cost_policy": config.zero_cost_policy,
         "zdr_approved_providers": list(config.zdr_approved_providers),
         "dataset_version": config.dataset_version,
         "target_count": len(targets),
@@ -359,4 +521,7 @@ async def run_benchmark(
         summaries=tuple(summaries),
         recommendations=recommendations,
         results=tuple(all_results),
+        contains_mock_results=contains_mock_results,
+        mock_only=mock_only,
+        warnings=tuple(warnings),
     )

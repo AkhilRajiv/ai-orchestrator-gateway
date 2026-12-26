@@ -18,6 +18,7 @@ def load_dataset(
     categories: set[str] | frozenset[str] | None = None,
     difficulties: set[str] | frozenset[str] | None = None,
     limit: int | None = None,
+    per_category_limit: int | None = None,
     check_pii: bool = True,
 ) -> tuple[list[BenchmarkCase], dict[str, Any]]:
     """Loads, validates, and optionally filters a benchmark JSON dataset.
@@ -56,6 +57,17 @@ def load_dataset(
     if difficulties:
         allowed_diffs = {d.strip().lower() for d in difficulties if d.strip()}
         filtered = [c for c in filtered if c.difficulty in allowed_diffs]
+    if per_category_limit is not None:
+        if per_category_limit < 1:
+            raise ValueError("per_category_limit must be >= 1.")
+        per_cat_counts: dict[str, int] = {}
+        sampled: list[BenchmarkCase] = []
+        for c in filtered:
+            seen = per_cat_counts.get(c.category, 0)
+            if seen < per_category_limit:
+                sampled.append(c)
+                per_cat_counts[c.category] = seen + 1
+        filtered = sampled
     if limit is not None:
         if limit < 1:
             raise ValueError("limit must be >= 1.")

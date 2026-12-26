@@ -23,8 +23,11 @@ from app.benchmark.models import (
 )
 from app.benchmark.presets import (
     build_default_provider_presets,
+    build_local_qwen_registry,
+    build_local_qwen_target,
     build_offline_mock_registry,
     load_targets_from_json,
+    try_load_local_qwen_engine,
 )
 from app.benchmark.report import (
     compare_reports,
@@ -57,6 +60,8 @@ __all__ = [
     "TokenStats",
     "aggregate_provider_results",
     "build_default_provider_presets",
+    "build_local_qwen_registry",
+    "build_local_qwen_target",
     "build_offline_mock_registry",
     "build_tradeoff_recommendations",
     "compare_reports",
@@ -68,5 +73,6 @@ __all__ = [
     "render_markdown_report",
     "run_benchmark",
     "summarize_latencies",
+    "try_load_local_qwen_engine",
     "write_report_files",
 ]
