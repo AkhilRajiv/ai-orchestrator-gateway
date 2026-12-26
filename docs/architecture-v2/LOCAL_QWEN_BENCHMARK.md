@@ -1,6 +1,6 @@
-# Local Qwen2.5-1.5B Benchmark Report (Zero-Cost Baseline)
+# Local Qwen2.5-1.5B Benchmark Report (Zero-Cost Baseline & Optimized Run)
 
-> **Scope notice:** This document records a **local in-process model benchmark only** (`result_kind="local_model"`, `is_mock=False`). It is **NOT** a cloud-provider comparison, **NO** external API calls were made, **NO** models were downloaded, and total project spend was **₹0**. Production routing (`app/router.py`, `app/config.py`) was not modified. Raw prompts and raw generated responses are intentionally excluded.
+> **Scope notice:** This document records **local in-process model benchmarks only** (`result_kind="local_model"`, `is_mock=False`). It is **NOT** a cloud-provider comparison, **NO** external API calls were made, **NO** models were downloaded, and total project spend was **₹0**. Production routing (`app/router.py`, `app/config.py`) was not modified. Raw prompts, raw generated responses, and JSON/Markdown artifacts remain local under ignored `benchmark_reports/`.
 
 ## 1. Hardware & Model Configuration
 
@@ -12,22 +12,34 @@
 - **Prompting policy:** Raw-text mode (`json_mode=False`) for text cases; RFC 8259 JSON directive with `json_mode=False` for generic JSON cases (legacy gateway `AIStructuredOutput` envelope remains unchanged when `json_mode=True`).
 - **Dataset:** `default_60.json` (`aog-benchmark-default-60`, v1.0) — 60 synthetic, PII-free cases across 6 categories (10 each).
 
-## 2. Full 60-Case Baseline Results (`local_qwen_full60`)
+## 2. Full 60-Case Comparison: Original Baseline vs. Post-Optimization
 
-Baseline executed before Phase 6.3 disabled `output_scores` in raw-text benchmark mode (`--timeout 150`, wall time `4m 37s`):
+All numbers below are **measured** directly from `benchmark_reports/local_qwen_full60.json` (git `5724e2d`, `output_scores=True`) and `benchmark_reports/local_qwen_full60_p64.json` (git `e50180b`, `output_scores=False`). Exact **60/60 per-case parity** was verified across `status`, `correct`, `json_valid`, `prompt_tokens`, `completion_tokens`, `output_char_len`, and `finish_reason` (`0` diffs).
 
-| Metric | Value |
-| :--- | :--- |
-| Requests (`ok / fail / skip`) | **60 / 0 / 0** (`100.0%` success, `0` timeouts, `0` truncations) |
-| Deterministic correctness | **83.3%** (`50 / 60`) |
-| Strict/parsed JSON validity | **90.0%** (`9 / 10`) |
-| Latency (`mean / median / p95`) | `4265.52 / 1420.88 / 17057.2 ms` |
-| Throughput (`median / mean`, range) | `19.12 / 18.91 tok/s` (`13.14 – 22.59 tok/s`) |
-| Time to First Token (TTFT) | `N/A` (local in-process engine does not stream) |
-| Token usage (`reported / estimated / missing`) | `60 / 0 / 0` (`3,899` prompt, `4,791` completion; mean `64.98 / 79.85`) |
-| Estimated USD cost | `N/A` (local compute; ₹0 external API spend, no invented pricing) |
+| Metric | Baseline (`local_qwen_full60`, `output_scores=True`) | Optimized (`local_qwen_full60_p64`, `output_scores=False`) | Delta |
+| :--- | :---: | :---: | :---: |
+| Requests (`ok / fail / skip`) | `60 / 0 / 0` (`100.0%`) | `60 / 0 / 0` (`100.0%`) | `0` (`0.0%`) |
+| Timeouts / Truncations | `0 / 0` | `0 / 0` | `0` |
+| Deterministic correctness | `83.3%` (`50 / 60`) | `83.3%` (`50 / 60`) | `0.0%` (exact parity) |
+| Strict/parsed JSON validity | `90.0%` (`9 / 10`) | `90.0%` (`9 / 10`) | `0.0%` (exact parity) |
+| Prompt / Completion tokens (`reported`) | `3,899 / 4,791` (mean `64.98 / 79.85`) | `3,899 / 4,791` (mean `64.98 / 79.85`) | Exact parity |
+| Estimated / Missing usage counts | `0 / 0` | `0 / 0` | `0` |
+| Latency — Mean | `4265.52 ms` | `4089.74 ms` | `-175.78 ms` (`-4.1%`) |
+| Latency — Median | `1420.88 ms` | `1393.49 ms` | `-27.39 ms` (`-1.9%`) |
+| Latency — P95 | `17057.2 ms` | `15756.62 ms` | `-1300.58 ms` (`-7.6%`) |
+| Throughput — Median | `19.12 tok/s` | `19.56 tok/s` | `+0.44 tok/s` (`+2.3%`) |
+| Throughput — Mean (Min–Max) | `18.91 tok/s` (`13.14 – 22.59`) | `19.46 tok/s` (`16.65 – 21.85`) | `+0.55 tok/s` (min `+26.7%`) |
+| Time to First Token (TTFT) | `N/A` (non-streaming local engine) | `N/A` (non-streaming local engine) | — |
+| Estimated USD cost | `N/A` (local compute; ₹0 API spend) | `N/A` (local compute; ₹0 API spend) | — |
+| Allocated VRAM (`before → after`) | `2945.3 → 2961.5 MiB` (`+16.2 MiB`) | `2945.3 → 2961.5 MiB` (`+16.2 MiB`) | Exact match |
+| Peak allocated VRAM | `3925.6 MiB` | **`2976.6 MiB`** | **`-949.0 MiB` (`-24.2%`)** |
+| Reserved VRAM (`before → after`) | `3134.0 → 6630.0 MiB` | **`3134.0 → 3160.0 MiB`** | **`-3470.0 MiB` (`-52.3%`)** |
+| Peak reserved VRAM | *(not recorded in pre-6.3 schema)* | **`3160.0 MiB`** | Now measured |
+| Device total VRAM (`mem_get_info`) | `6140.5 MiB` *(device props)* | `6140.5 MiB` | Same |
+| Device-reported free VRAM (`before → after`) | *(not recorded in pre-6.3 schema)* | `1946.0 → 1884.0 MiB` (`-62.0 MiB`) | Now measured |
+| Wall time (incl. model load) | `4m 37s` | `4m 30s` | `-7s` |
 
-### Category-Wise Deterministic Correctness (60-Case Baseline)
+### Category-Wise Deterministic Correctness (Identical in Both 60-Case Runs)
 
 | Category | Passed | Rate | JSON Valid | Failed Case IDs (Deterministic Rule) |
 | :--- | :---: | :---: | :---: | :--- |
@@ -38,44 +50,27 @@ Baseline executed before Phase 6.3 disabled `output_scores` in raw-text benchmar
 | `structured_json` | 8 / 10 | 80.0% | 9 / 10 (90.0%) | `json_09` (`json_exact:audit` expected `True`), `json_10` (markdown fence rejected) |
 | `general_reasoning` | 6 / 10 | 60.0% | `N/A` | `reason_01` (`150`), `reason_04` (`no`), `reason_07` (`1/2`/`0.5`/`50%`), `reason_10` (`3`/`2`) |
 
-> **Quality disclaimer:** Deterministic pass rates measure rule compliance (exact keys, types, line/word limits, Python AST syntax, required/forbidden substrings). They do **not** replace human grading or sandboxed functional code tests.
+> **Quality disclaimer:** Deterministic pass rates measure rule compliance (exact keys, types, line/word limits, Python AST syntax, required/forbidden substrings). They do **not** measure subjective human answer quality or sandboxed functional code correctness.
 
-## 3. GPU Memory Investigation & Phase 6.3 Optimization
+## 3. GPU Memory Root Cause, Optimization & Remaining Limitations
 
-### Root Cause of `reserved_after = 6630.0 MiB` on a `6140.5 MiB` GPU
-- In the 60-case baseline, **live allocated tensors stayed flat** (`2945.3 → 2961.5 MiB`, `+16.2 MiB`), confirming no tensor leak. However, `peak_alloc` reached `3925.6 MiB` and PyTorch's caching allocator grew `reserved_after` to **`6630.0 MiB`** (`489.5 MiB` above physical VRAM via Windows WDDM shared GPU memory).
-- Cause: `LocalInferenceEngine.generate_with_status()` unconditionally passed `output_scores=True` and called `compute_transition_scores(..., normalize_logits=True)`. For Qwen2.5 (vocab size `151,936`), each generated step retains a `[1, 151936]` logit tensor plus `log_softmax` intermediates; variable-length generations fragment the CUDA caching allocator pool.
-- Benchmark runs do **not** use transition scores — exact token counts come directly from `model_inputs.input_ids.shape[1]` and `generated_tokens.numel()`.
+### Root Cause
+- In the baseline 60-case run, live PyTorch `allocated` memory stayed flat (`2945.3 → 2961.5 MiB`, `+16.2 MiB`), showing no tensor leak, while `peak_allocated` spiked to `3925.6 MiB` and `reserved_after` climbed to **`6630.0 MiB`** (`489.5 MiB` above physical `6140.5 MiB` VRAM via Windows WDDM shared GPU memory).
+- Cause: `LocalInferenceEngine.generate_with_status()` unconditionally passed `output_scores=True` and invoked `compute_transition_scores(..., normalize_logits=True)`. For Qwen2.5 (vocab size `151,936`), each generated token retained a `[1, 151936]` logit tensor plus `log_softmax` intermediates, fragmenting PyTorch's CUDA caching allocator across variable-length prompts.
 
-### Fix Applied (Zero Legacy Behavior Change)
-- Added optional `compute_scores: bool | None = None` to `LocalInferenceEngine.generate_with_status()` and `generate()`.
-- When `compute_scores is None`, it defaults to `bool(json_mode)`:
-  - Legacy gateway (`json_mode=True`): keeps `output_scores=True` and transition-score extraction unchanged.
-  - Raw-text / generic JSON benchmark mode (`json_mode=False`): sets `output_scores=False` and skips `compute_transition_scores()`, releasing local GPU tensor references in a `finally` block without calling `torch.cuda.empty_cache()` after every request.
-- Expanded CUDA reporting in `app/benchmark/runner.py` and `report.py` to distinguish **allocated**, **reserved**, **peak allocated**, **peak reserved**, and **device-reported** (`torch.cuda.mem_get_info(0)`) total/free memory.
+### Optimization (Zero Legacy Behavior Change)
+- Added optional `compute_scores: bool | None = None` to `LocalInferenceEngine.generate_with_status()` and `generate()` (default `None` resolves to `bool(json_mode)`):
+  - Raw-text / generic JSON benchmark mode (`json_mode=False`): disables `output_scores` and skips `compute_transition_scores()`, releasing local tensor references in a `finally` block without calling `torch.cuda.empty_cache()` after every request.
+  - Legacy gateway (`json_mode=True`): preserves `output_scores=True` and transition-score extraction unchanged for `confidence_engine`.
+- Result across the full 60-case optimized run: `reserved_after` dropped from `6630.0 MiB` to **`3160.0 MiB`** (`peak_reserved=3160.0 MiB`, `2980.5 MiB` below physical VRAM), and `peak_allocated` dropped from `3925.6 MiB` to **`2976.6 MiB`**, eliminating the WDDM overflow completely while preserving exact 60/60 output parity.
 
-### Six-Case Validation Comparison (`output_scores=True` vs `output_scores=False`)
+### Remaining GPU-Memory Limitations
+- **Legacy `json_mode=True` gateway path:** Still runs with `output_scores=True` because `confidence_engine` consumes transition scores; sustained variable-length legacy gateway traffic on 6 GB VRAM may still experience higher allocator peaks or fragmentation.
+- **Shared host GPU usage:** Before the benchmark loop started, `mem_get_info` reported `1946.0 MiB` free out of `6140.5 MiB` total while PyTorch had reserved `3134.0 MiB` (meaning ~`1060.5 MiB` was occupied by Windows display/other GPU contexts outside PyTorch). Device-reported free memory finished at `1884.0 MiB` (`-62.0 MiB`).
+- **Windows WDDM caching behavior:** Under heavy concurrent or longer-context workloads (`max_ctx=32768`), `torch.cuda.memory_reserved(0)` can still expand beyond physical VRAM via WDDM shared memory even when live `allocated` memory fits comfortably.
+- **Prior 6-case validation:** `local_qwen_smoke6.*` (`output_scores=True`, `8.38 tok/s` med, `3576.6 MiB` peak alloc, `3956.0 MiB` reserved) and `local_qwen_smoke6_p63.*` (`output_scores=False`, `15.9 tok/s` med, `2970.0 MiB` peak alloc, `3160.0 MiB` reserved) remain preserved locally under ignored `benchmark_reports/`.
 
-| Metric | Prior 6-Case (`local_qwen_smoke6`, `output_scores=True`) | Phase 6.3 6-Case (`local_qwen_smoke6_p63`, `output_scores=False`) |
-| :--- | :---: | :---: |
-| Ok / Fail / Skip | `6 / 0 / 0` | `6 / 0 / 0` |
-| Deterministic correctness | `83.3%` (`5 / 6`) | `83.3%` (`5 / 6`) |
-| JSON validity | `100.0%` (`1 / 1`) | `100.0%` (`1 / 1`) |
-| Prompt / Completion tokens | `357 / 470` | `357 / 470` (identical) |
-| Median latency | `5687.72 ms` | `2757.28 ms` (`-51.5%`) |
-| Median throughput | `8.38 tok/s` | `15.9 tok/s` (`+89.7%`) |
-| Allocated VRAM (`before → after`) | `2945.3 → 2961.5 MiB` (`+16.2 MiB`) | `2945.3 → 2953.4 MiB` (`+8.1 MiB`) |
-| Peak allocated VRAM | `3576.6 MiB` | `2970.0 MiB` (`-606.6 MiB`) |
-| Reserved VRAM (`before → after`, peak) | `3134.0 → 3956.0 MiB` *(peak unrecorded)* | `3134.0 → 3160.0 MiB` (`peak=3160.0 MiB`, `-796.0 MiB`) |
-| Device-reported free VRAM | *(not recorded)* | `1946.0 → 1892.0 MiB` of `6140.5 MiB` |
-| Wall time (incl. model load) | `2m 01s` | `1m 02s` |
-
-### Limitations
-- Per Phase 6.3 scope, the full 60-case benchmark was **not** rerun after disabling `output_scores`, because the six-case run verified identical token counts, output lengths, and deterministic pass/fail outcomes. The historical 60-case `reserved_after=6630.0 MiB` figure reflects the **pre-optimization** (`output_scores=True`) baseline; long 60-case allocator behavior with `output_scores=False` has not yet been re-measured.
-- On Windows WDDM GPUs, `torch.cuda.memory_reserved(0)` can still exceed physical VRAM (`mem_get_info` total) under fragmented workloads even when live `allocated` memory fits comfortably.
-- Local artifacts remain on disk under ignored directory `benchmark_reports/` (`local_qwen_smoke6.*`, `local_qwen_full60.*`, `local_qwen_smoke6_p63.*`).
-
-## 4. Reproduction Command (Offline, ₹0)
+## 4. Exact Reproduction Command (Offline, ₹0)
 
 ```powershell
 $env:PYTHONDONTWRITEBYTECODE = "1"
@@ -89,9 +84,6 @@ $env:TORCH_HOME = "D:\projects\ai-orchestrator\hf_cache\torch"
 $env:HF_HUB_OFFLINE = "1"
 $env:TRANSFORMERS_OFFLINE = "1"
 
-# Six-case validation (1 per category)
-.\venv\Scripts\python.exe -m app.benchmark.cli --mode local --per-category-limit 1 --no-stream --concurrency 1 --timeout 60 --output-dir benchmark_reports --prefix local_qwen_smoke6
-
-# Full 60-case local benchmark
-.\venv\Scripts\python.exe -m app.benchmark.cli --mode local --no-stream --concurrency 1 --timeout 150 --output-dir benchmark_reports --prefix local_qwen_full60
+# Full 60-case optimized local benchmark (output_scores=False)
+.\venv\Scripts\python.exe -m app.benchmark.cli --mode local --no-stream --concurrency 1 --timeout 150 --output-dir benchmark_reports --prefix local_qwen_full60_p64
 ```
