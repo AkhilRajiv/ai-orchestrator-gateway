@@ -48,3 +48,4 @@ Key properties of `docker-compose.prod.yml` + `deploy/nginx/nginx.conf`:
 - In Windows hybrid dev setups, keep `APP_ENV=development` locally so offline/local services stay convenient; staging and production always fail closed.
 - Run `alembic upgrade head` explicitly against PostgreSQL before enabling traffic; never run destructive resets against persistent volumes.
 - `docker-compose.prod.yml` uses `nginx:1.27.4-alpine` (open-source, ₹0); no paid cloud load balancers or services are required.
+- Live `nginx:1.27.4-alpine` config/TLS/SSE/header/log validation results and remaining Linux/build prerequisites are documented in [PHASE_9_DEPLOYMENT_VALIDATION.md](PHASE_9_DEPLOYMENT_VALIDATION.md).
