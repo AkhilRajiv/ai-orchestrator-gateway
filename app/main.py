@@ -609,7 +609,13 @@ async def chat_endpoint(request: ChatRequest, fast_req: Request):
         from app.auth.dependencies import resolve_request_auth
         from app.db.session import get_session_factory
 
-        factory = get_session_factory()
+        try:
+            factory = get_session_factory()
+        except RuntimeError:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Authentication store is currently unavailable."},
+            )
         async with factory() as db_sess:
             resolved = await resolve_request_auth(fast_req, db_sess)
             if resolved is None:

@@ -135,3 +135,6 @@ networks:
   # Restricted egress network for backend/celery only (pair with host DOCKER-USER/nftables rules).
   egress:
     driver: bridge
+    ipam:
+      config:
+        - subnet: ${EGRESS_NETWORK_SUBNET:-172.30.0.0/24}
